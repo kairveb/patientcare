@@ -33,7 +33,109 @@ class BillingAggregationService
 
     public function previewForAdmission(Admission $admission): array
     {
+        if (in_array($admission->status, [Admission::STATUS_REQUESTED, Admission::STATUS_APPROVED], true)) {
+            return [
+                'patient_id' => $admission->patient_id,
+                'admission_id' => $admission->id,
+                'billing_state' => 'NOT_ADMITTED',
+                'message' => 'Charges start when the patient is admitted.',
+                'statement_number' => null,
+                'status' => null,
+                'is_current' => false,
+                'items' => [],
+            ];
+        }
+
+        $this->assertAdmissionBillable($admission);
+
         return $this->preview($admission->patient, $this->encountersForAdmission($admission), $admission);
+    }
+
+    public function assertAdmissionBillable(Admission $admission): void
+    {
+        if (! in_array($admission->status, [
+            Admission::STATUS_ADMITTED,
+            Admission::STATUS_TRANSFERRED,
+            Admission::STATUS_DISCHARGED,
+        ], true)) {
+            throw ValidationException::withMessages([
+                'billing' => ['Charges start when the patient is admitted.'],
+            ]);
+        }
+
+        if (! $admission->admitted_at) {
+            throw ValidationException::withMessages([
+                'billing' => ['Cannot calculate bed charges because the admission timestamp is missing.'],
+            ]);
+        }
+    }
+
+    public function assertAdmissionStatementCurrent(Admission $admission, EncounterBill $bill): void
+    {
+        $currentBill = $this->currentAdmissionStatementFor($admission);
+        if (! $currentBill || (int) $currentBill->id !== (int) $bill->id) {
+            throw ValidationException::withMessages([
+                'billing' => ['The billing statement is incomplete or out of date and cannot be sent to BDMS.'],
+            ]);
+        }
+    }
+
+    public function currentAdmissionStatementFor(Admission $admission): ?EncounterBill
+    {
+        if (! in_array($admission->status, [
+            Admission::STATUS_ADMITTED,
+            Admission::STATUS_TRANSFERRED,
+            Admission::STATUS_DISCHARGED,
+        ], true) || ! $admission->admitted_at) {
+            return null;
+        }
+
+        $bill = EncounterBill::query()
+            ->where('admission_id', $admission->id)
+            ->latest('generated_at')
+            ->latest('id')
+            ->first();
+
+        if (! $bill || $bill->total === null || blank($bill->source_fingerprint)) {
+            return null;
+        }
+
+        try {
+            $preview = $this->previewForAdmission($admission);
+        } catch (ValidationException) {
+            return null;
+        }
+
+        if (! hash_equals($bill->source_fingerprint, $preview['source_fingerprint'])) {
+            return null;
+        }
+
+        return $bill;
+    }
+
+    public function requireCurrentAdmissionStatement(Admission $admission): EncounterBill
+    {
+        $this->assertAdmissionBillable($admission);
+
+        $bill = EncounterBill::query()
+            ->where('admission_id', $admission->id)
+            ->latest('generated_at')
+            ->latest('id')
+            ->first();
+
+        if (! $bill || $bill->total === null) {
+            throw ValidationException::withMessages([
+                'billing' => ['A persisted, complete billing statement must be generated before requesting billing clearance.'],
+            ]);
+        }
+
+        if (! $this->currentAdmissionStatementFor($admission)) {
+            throw ValidationException::withMessages([
+                'billing' => ['The billing statement is out of date. Regenerate the current statement before requesting billing clearance.'],
+            ]);
+        }
+
+        return $bill;
     }
 
     public function generateForEncounter(Encounter $encounter, User $actor): EncounterBill
@@ -237,6 +339,10 @@ class BillingAggregationService
         User $actor,
     ): EncounterBill {
         return DB::transaction(function () use ($patient, $encounters, $admission, $rootEncounter, $actor): EncounterBill {
+            if ($admission) {
+                $this->assertAdmissionBillable($admission);
+            }
+
             $preview = $this->preview($patient, $encounters, $admission);
             $query = EncounterBill::query()->lockForUpdate();
             $admission ? $query->where('admission_id', $admission->id) : $query->where('encounter_id', $rootEncounter?->id);

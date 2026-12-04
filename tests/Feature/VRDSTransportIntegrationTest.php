@@ -387,7 +387,11 @@ class VRDSTransportIntegrationTest extends TestCase
         $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
         config()->set('integrations.mode', 'live');
         config()->set('integrations.max_attempts', 2);
-        IntegrationPartner::query()->where('code', 'vrds')->update(['base_url' => null, 'outbound_token' => null]);
+        IntegrationPartner::query()->where('code', 'vrds')->update([
+            'mode' => 'live',
+            'base_url' => null,
+            'outbound_token' => null,
+        ]);
 
         $job = new DeliverIntegrationOutbox((int) $dispatch->id);
         $job->handle(app(IntegrationPayloadFactory::class));
@@ -398,7 +402,7 @@ class VRDSTransportIntegrationTest extends TestCase
         $this->assertSame('REQUESTED', $transport->fresh()->status);
 
         config()->set('integrations.mode', 'mock');
-        IntegrationPartner::query()->where('code', 'vrds')->update(['active' => true]);
+        IntegrationPartner::query()->where('code', 'vrds')->update(['active' => true, 'mode' => 'mock']);
         $transport->update(['external_id' => 'VRDS-CANCEL-1']);
         app(TransportRequestService::class)->cancel($transport, $nurse, 'Transport no longer needed');
         $cancel = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_cancel')->firstOrFail();

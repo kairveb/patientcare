@@ -27,7 +27,7 @@ class IntegrationPartnerSeeder extends Seeder
                 }
 
                 $partner->active = true;
-                $partner->mode = config('integrations.mode', 'mock');
+                $partner->mode = 'mock';
                 $partner->allowed_abilities = $settings['abilities'];
                 $partner->base_url = $settings['base_url'] ?: null;
                 if (filled($settings['api_key'])) {

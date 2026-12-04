@@ -260,6 +260,7 @@ class InpatientBedStateWorkflowTest extends TestCase
     public function test_existing_admission_without_active_bed_can_be_assigned_without_changing_lifecycle(): void
     {
         [$admission, , $bed] = $this->fixture(Admission::STATUS_ADMITTED);
+        $admission->update(['admitted_at' => now()]);
         $originalAdmittedAt = $admission->admitted_at;
         $registration = $this->registration();
 
@@ -284,6 +285,7 @@ class InpatientBedStateWorkflowTest extends TestCase
         ]);
 
         [$apiAdmission, , $apiBed] = $this->fixture(Admission::STATUS_TRANSFERRED);
+        $apiAdmission->update(['admitted_at' => now()]);
         $token = $registration->createToken('existing-admission-bed-assignment')->plainTextToken;
         $this->withToken($token)->getJson("/api/v1/admissions/{$apiAdmission->id}")
             ->assertOk()

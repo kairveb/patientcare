@@ -112,6 +112,30 @@ class IntegrationRoundOneTest extends TestCase
         }
     }
 
+    public function test_admin_outputs_show_effective_partner_mode_not_only_stored_mode(): void
+    {
+        config()->set('integrations.mode', 'live');
+        IntegrationPartner::query()->where('code', 'bdms')->update(['mode' => 'live']);
+        IntegrationPartner::query()->where('code', 'hics')->update(['mode' => 'mock']);
+        $admin = User::factory()->create();
+        $admin->roles()->attach(Role::query()->where('name', 'admin')->firstOrFail());
+
+        $this->actingAs($admin)->get('/admin/integrations')
+            ->assertOk()
+            ->assertSee('live')
+            ->assertSee('mock');
+        $this->actingAs($admin)->getJson('/api/v1/integrations/admin')
+            ->assertOk()
+            ->assertJsonFragment(['code' => 'bdms', 'effective_mode' => 'live'])
+            ->assertJsonFragment(['code' => 'hics', 'effective_mode' => 'mock']);
+
+        config()->set('integrations.mode', 'mock');
+        $this->actingAs($admin)->getJson('/api/v1/integrations/admin')
+            ->assertOk()
+            ->assertJsonFragment(['code' => 'bdms', 'effective_mode' => 'mock'])
+            ->assertJsonFragment(['code' => 'hics', 'effective_mode' => 'mock']);
+    }
+
     public function test_partner_auth_accepts_keys_rejects_bad_keys_missing_abilities_and_human_tokens(): void
     {
         $this->withHeaders($this->partnerHeaders('bdms'))
@@ -247,7 +271,7 @@ class IntegrationRoundOneTest extends TestCase
         $consents->record($patient, 'BDMS_SHARING', true, null, 'self');
         $bill = $this->billingStatement('UNPAID', $patient);
         $partner = IntegrationPartner::where('code', 'bdms')->firstOrFail();
-        $partner->update(['base_url' => null, 'outbound_token' => null]);
+        $partner->update(['mode' => 'live', 'base_url' => null, 'outbound_token' => null]);
         $outbox = IntegrationOutbox::create([
             'integration_partner_id' => $partner->id,
             'entity_type' => 'billing_statement',

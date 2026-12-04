@@ -210,6 +210,7 @@ class IntegrationRoundTwoTest extends TestCase
         config()->set('integrations.mode', 'live');
         config()->set('integrations.max_attempts', 2);
         Http::fake(fn () => Http::response([], 503));
+        IntegrationPartner::query()->whereIn('code', self::PARTNERS)->update(['mode' => 'live']);
 
         $patient = Patient::factory()->create();
         $encounter = Encounter::factory()->create(['patient_id' => $patient->id]);

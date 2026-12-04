@@ -262,10 +262,14 @@
                         <p class="mt-1 text-sm text-slate-600">Request only; billing clearance status is returned by the billing partner.</p>
                     </div>
                     @if (in_array($admission->status, ['ADMITTED', 'TRANSFERRED']) && $admission->dischargeSummary?->status === \App\Models\DischargeSummary::STATUS_APPROVED)
-                        <form method="POST" action="{{ route('admissions.billing-clearance.request', $admission) }}">
-                            @csrf
-                            <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white">Request billing clearance</button>
-                        </form>
+                        @if ($clearanceStatementReady)
+                            <form method="POST" action="{{ route('admissions.billing-clearance.request', $admission) }}">
+                                @csrf
+                                <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white">Request billing clearance</button>
+                            </form>
+                        @else
+                            <p role="status" class="text-sm text-amber-800">Waiting for a current billing statement. Ask an administrator to generate or refresh the statement before requesting clearance.</p>
+                        @endif
                     @else
                         <p class="text-sm text-slate-500">Available after an attending physician discharge summary is approved.</p>
                     @endif
@@ -299,20 +303,26 @@
                         <h3 class="font-semibold text-slate-800">Itemized Billing</h3>
                         @if ($billingError)<p role="alert" class="mt-2 text-sm text-amber-800">{{ $billingError }}</p>@endif
                         @if ($billingSummary)
-                            <p class="mt-1 text-sm text-slate-600">Statement {{ $billingSummary['statement_number'] ?? 'not generated' }} · {{ $billingSummary['status'] }}{{ ! $billingSummary['is_current'] && $billingSummary['statement_number'] ? ' · out of date' : '' }}</p>
-                            <p class="mt-2 text-lg font-bold">{{ $billingSummary['currency'] }} {{ number_format((float) $billingSummary['total'], 2) }}</p>
-                            <div class="mt-3 divide-y divide-slate-100">
-                                @foreach ($billingSummary['items'] as $item)
-                                    <div class="flex justify-between py-2 text-sm"><span>{{ $item['description'] }} × {{ $item['quantity'] }}</span><span>{{ $item['currency'] }} {{ number_format((float) $item['line_total'], 2) }}</span></div>
-                                @endforeach
-                            </div>
+                            @if (($billingSummary['billing_state'] ?? null) === 'NOT_ADMITTED')
+                                <p class="mt-2 text-sm text-slate-600">{{ $billingSummary['message'] }}</p>
+                            @else
+                                <p class="mt-1 text-sm text-slate-600">Statement {{ $billingSummary['statement_number'] ?? 'not generated' }} · {{ $billingSummary['status'] }}{{ ! $billingSummary['is_current'] && $billingSummary['statement_number'] ? ' · out of date' : '' }}</p>
+                                <p class="mt-2 text-lg font-bold">{{ $billingSummary['currency'] }} {{ number_format((float) $billingSummary['total'], 2) }}</p>
+                                <div class="mt-3 divide-y divide-slate-100">
+                                    @foreach ($billingSummary['items'] as $item)
+                                        <div class="flex justify-between py-2 text-sm"><span>{{ $item['description'] }} × {{ $item['quantity'] }}</span><span>{{ $item['currency'] }} {{ number_format((float) $item['line_total'], 2) }}</span></div>
+                                    @endforeach
+                                </div>
+                            @endif
                         @endif
                     </div>
                     @role('super-admin')
+                    @if (in_array($admission->status, ['ADMITTED', 'TRANSFERRED', 'DISCHARGED'], true))
                         <form method="POST" action="{{ route('billing.admissions.generate', $admission) }}">
                             @csrf
                             <button class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white">Generate / refresh statement</button>
                         </form>
+                    @endif
                     @endrole
                 </div>
             </section>

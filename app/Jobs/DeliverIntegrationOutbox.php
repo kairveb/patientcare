@@ -9,6 +9,7 @@ use App\Services\IntegrationPayloadFactory;
 use App\Services\IntegrationReference;
 use App\Services\MockPartnerClient;
 use App\Services\HttpPartnerClient;
+use App\Services\IntegrationModeResolver;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -50,7 +51,8 @@ class DeliverIntegrationOutbox implements ShouldQueue
         $requestId = (string) Str::uuid();
         try {
             $payload = $payloads->make($outbox, $requestId);
-            $client = config('integrations.mode', 'mock') === 'mock'
+            $effectiveMode = app(IntegrationModeResolver::class)->effectiveModeFor($outbox->partner);
+            $client = $effectiveMode === 'mock'
                 ? app(MockPartnerClient::class)
                 : app(HttpPartnerClient::class);
             $path = match ($outbox->entity_type) {
@@ -72,7 +74,7 @@ class DeliverIntegrationOutbox implements ShouldQueue
             $outbox->update(['status' => 'SENT', 'next_retry_at' => null, 'last_error' => null]);
             $this->storePartnerResponse($outbox, $result['body']);
             if ($outbox->entity_type === 'vrds_dispatch_request'
-                && config('integrations.mode', 'mock') === 'mock'
+                && $effectiveMode === 'mock'
                 && is_array($result['body']['mock_callbacks'] ?? null)) {
                 $transport = \App\Models\TransportRequest::query()->find($outbox->entity_id);
                 foreach ($result['body']['mock_callbacks'] as $callback) {

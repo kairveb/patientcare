@@ -240,6 +240,12 @@ class AdmissionService
                 ]);
             }
 
+            if ($canAssignMissingBed && ! $lockedAdmission->admitted_at) {
+                throw ValidationException::withMessages([
+                    'admitted_at' => ['A bed cannot be assigned to an admitted or transferred admission without an admission timestamp.'],
+                ]);
+            }
+
             if ($isApproved) {
                 $lockedAdmission->update([
                     'status' => Admission::STATUS_ADMITTED,

@@ -4,8 +4,10 @@ namespace Tests\Feature;
 
 use App\Models\Admission;
 use App\Models\BillingClearanceRequest;
+use App\Models\ChargeRate;
 use App\Models\Patient;
 use App\Models\User;
+use App\Services\BillingAggregationService;
 use App\Services\DischargeSummaryService;
 use Database\Seeders\HimsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -127,6 +129,11 @@ class AdmissionClearanceWorkflowTest extends TestCase
             'discharge_instructions' => 'Follow up as advised.',
         ]);
         app(DischargeSummaryService::class)->approve($summary, $doctor);
+        $this->createBedRate();
+        app(BillingAggregationService::class)->generateForAdmission(
+            $admission,
+            $this->user('super-admin@coor.test')
+        );
 
         $nurse = $this->user('nurse@coor.test');
         $token = $nurse->createToken('billing-clearance-test')->plainTextToken;
@@ -183,6 +190,11 @@ class AdmissionClearanceWorkflowTest extends TestCase
             'discharge_instructions' => 'Follow up as advised.',
         ]);
         app(DischargeSummaryService::class)->approve($summary, $doctor);
+        $this->createBedRate();
+        app(BillingAggregationService::class)->generateForAdmission(
+            $admission,
+            $this->user('super-admin@coor.test')
+        );
 
         $this->actingAs($this->user('nurse@coor.test'))
             ->post(route('admissions.billing-clearance.request', $admission))
@@ -213,5 +225,17 @@ class AdmissionClearanceWorkflowTest extends TestCase
     private function user(string $email): User
     {
         return User::where('email', $email)->firstOrFail();
+    }
+
+    private function createBedRate(): void
+    {
+        ChargeRate::create([
+            'charge_code' => 'bed:default',
+            'category' => ChargeRate::CATEGORY_BED_DAILY,
+            'description' => 'Daily bed rate',
+            'unit_amount' => 1200,
+            'currency' => 'PHP',
+            'active' => true,
+        ]);
     }
 }

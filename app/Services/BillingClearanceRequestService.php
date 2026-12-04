@@ -12,9 +12,9 @@ class BillingClearanceRequestService
 {
     public function __construct(
         protected DischargeSummaryService $dischargeSummaries,
+        protected BillingAggregationService $billing,
         protected AuditLogService $audit,
-    ) {
-    }
+    ) {}
 
     public function request(Admission $admission, User $requester): BillingClearanceRequest
     {
@@ -34,6 +34,12 @@ class BillingClearanceRequestService
                 ]);
             }
 
+            if (! $lockedAdmission->admitted_at) {
+                throw ValidationException::withMessages([
+                    'admitted_at' => ['Billing clearance requires an admission timestamp.'],
+                ]);
+            }
+
             $this->dischargeSummaries->assertAdmissionSummaryApproved($lockedAdmission);
 
             $existingRequest = $lockedAdmission->billingClearanceRequests()->first();
@@ -46,6 +52,8 @@ class BillingClearanceRequestService
                     'billing_clearance' => ['A billing clearance request already exists for this admission.'],
                 ]);
             }
+
+            $this->billing->requireCurrentAdmissionStatement($lockedAdmission);
 
             $clearanceRequest = BillingClearanceRequest::create([
                 'admission_id' => $lockedAdmission->id,

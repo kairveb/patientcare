@@ -103,6 +103,7 @@ class IntegrationPayloadFactory
             default => throw new \LogicException('Unsupported integration outbox entity.'),
         };
         $patient = $this->patientFor($entity);
+        $this->assertBdmsAdmissionBillingReady($outbox, $entity);
         $fields = match ($outbox->entity_type) {
             'billing_statement', 'billing_clearance' => ['patient_ref', 'statement_ref', 'encounter_ref', 'admission_ref', 'total', 'currency'],
             'care_request_lis' => ['patient_ref', 'request_ref', 'tests', 'urgency'],
@@ -182,8 +183,10 @@ class IntegrationPayloadFactory
                 ? $entity
                 : ($entity instanceof \App\Models\BillingClearanceRequest ? $entity->admission->bills->first() : null);
             $total = $bill?->total;
-            if ($total === null && $entity instanceof \App\Models\BillingClearanceRequest) {
-                $total = app(BillingAggregationService::class)->previewForAdmission($entity->admission)['total'];
+            if ($total === null) {
+                throw ValidationException::withMessages([
+                    'billing' => ['A generated billing statement with a complete total is required before BDMS delivery.'],
+                ]);
             }
 
             return [
@@ -197,7 +200,7 @@ class IntegrationPayloadFactory
                     : ($entity instanceof \App\Models\BillingClearanceRequest
                         ? $this->references->for('admission', (int) $entity->admission_id)
                         : null),
-                'total' => $total ?? '0.00',
+                'total' => $total,
                 'currency' => $bill?->currency ?? 'PHP',
             ];
         }
@@ -241,5 +244,37 @@ class IntegrationPayloadFactory
             $fields,
             (string) ($outbox->payload_reference['request_id'] ?? $outbox->idempotency_key)
         );
+    }
+
+    private function assertBdmsAdmissionBillingReady(IntegrationOutbox $outbox, Model $entity): void
+    {
+        if ($outbox->partner->code !== 'bdms') {
+            return;
+        }
+
+        $admission = match (true) {
+            $entity instanceof EncounterBill => $entity->admission,
+            $entity instanceof \App\Models\BillingClearanceRequest => $entity->admission,
+            default => null,
+        };
+
+        if ($admission) {
+            $billing = app(BillingAggregationService::class);
+            $billing->assertAdmissionBillable($admission);
+
+            if ($entity instanceof EncounterBill) {
+                $billing->assertAdmissionStatementCurrent($admission, $entity);
+            }
+        }
+
+        if ($entity instanceof \App\Models\BillingClearanceRequest) {
+            $bill = $admission?->bills->first();
+            if (! $bill || $bill->total === null) {
+                throw ValidationException::withMessages([
+                    'billing' => ['A generated billing statement with a complete total is required before BDMS delivery.'],
+                ]);
+            }
+            app(BillingAggregationService::class)->assertAdmissionStatementCurrent($admission, $bill);
+        }
     }
 }

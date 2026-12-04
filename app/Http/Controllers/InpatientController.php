@@ -138,6 +138,12 @@ class InpatientController extends Controller
         $billingSummary = null;
         $billingError = null;
         $paymentStatus = null;
+        $clearanceStatementReady = false;
+        if (auth()->user()->hasRole('nurse', 'registration')
+            && in_array($admission->status, [Admission::STATUS_ADMITTED, Admission::STATUS_TRANSFERRED], true)
+            && $admission->dischargeSummary?->status === DischargeSummary::STATUS_APPROVED) {
+            $clearanceStatementReady = $billing->currentAdmissionStatementFor($admission) !== null;
+        }
         if (auth()->user()->hasRole('super-admin') && auth()->user()->can('view-billing')) {
             try {
                 $billingSummary = $billing->previewForAdmission($admission);
@@ -156,7 +162,7 @@ class InpatientController extends Controller
             ->latest()
             ->first();
 
-        return view('inpatient.show-admission', compact('admission', 'availableBeds', 'assignableBeds', 'wards', 'selectedWardId', 'billingSummary', 'billingError', 'paymentStatus', 'canDischarge', 'dischargeBlockReason', 'transportRequest'));
+        return view('inpatient.show-admission', compact('admission', 'availableBeds', 'assignableBeds', 'wards', 'selectedWardId', 'billingSummary', 'billingError', 'paymentStatus', 'canDischarge', 'dischargeBlockReason', 'transportRequest', 'clearanceStatementReady'));
     }
 
     public function updateGuaranteeDetails(UpdateAdmissionGuaranteeRequest $request, Admission $admission)

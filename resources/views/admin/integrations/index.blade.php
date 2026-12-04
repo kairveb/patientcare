@@ -13,7 +13,7 @@
                 <thead><tr class="border-b text-slate-500"><th class="py-2 pr-4">Partner</th><th class="py-2 pr-4">Active</th><th class="py-2 pr-4">Mode</th><th class="py-2">Last used</th></tr></thead>
                 <tbody>
                 @foreach ($partners as $partner)
-                    <tr class="border-b last:border-0"><td class="py-3 pr-4 font-medium">{{ $partner->name }}</td><td class="py-3 pr-4">{{ $partner->active ? 'Yes' : 'No' }}</td><td class="py-3 pr-4">{{ $partner->mode }}</td><td class="py-3">{{ $partner->last_used_at?->format('M d, Y g:i A') ?? '—' }}</td></tr>
+                    <tr class="border-b last:border-0"><td class="py-3 pr-4 font-medium">{{ $partner->name }}</td><td class="py-3 pr-4">{{ $partner->active ? 'Yes' : 'No' }}</td><td class="py-3 pr-4">{{ $partner->effective_mode }}</td><td class="py-3">{{ $partner->last_used_at?->format('M d, Y g:i A') ?? '—' }}</td></tr>
                 @endforeach
                 </tbody>
             </table>

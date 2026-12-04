@@ -43,7 +43,7 @@ When a billing statement or billing-clearance request is created, the outbox sen
 }
 ```
 
-The admission and encounter reference are mutually exclusive where present. The partner should accept the `Idempotency-Key` header and return an external ID and state:
+The admission and encounter reference are mutually exclusive where present. BDMS receives only a persisted, current statement total: pre-admission billing is rejected, missing `admitted_at` fails closed, and clearance delivery requires a generated statement. No preview amount or zero-value fallback is sent. A nurse or registration user cannot create a billing-clearance request until a current statement exists: the web form shows a waiting-for-statement message, the API returns a billing validation error, and neither a request nor an outbox row is created. If a legacy or otherwise invalid outbox row reaches payload validation, it is dead-lettered rather than retried; that is not the normal missing-statement workflow. The partner should accept the `Idempotency-Key` header and return an external ID and state:
 
 ```json
 {"success": true, "external_id": "bdms-statement-123", "status": "RECEIVED"}
@@ -259,7 +259,7 @@ Add these values in HostForge's **Environment Variables** tab; do not create or 
 
 | Variable | Purpose |
 |---|---|
-| `INTEGRATION_MODE` | `mock` (default) or `live` |
+| `INTEGRATION_MODE` | Global safety override: `mock` forces every partner to mock; otherwise each partner's database `mode` (`mock` by default) selects delivery |
 | `INTEGRATION_WEBHOOK_TOLERANCE_SECONDS` | Allowed webhook clock skew (default 300) |
 | `INTEGRATION_MAX_ATTEMPTS` | Maximum automatic outbox attempts (default 8) |
 | `INTEGRATION_EXPORT_RETENTION_DAYS` | HADS export snapshot retention (default 30 days) |
@@ -272,30 +272,95 @@ Add these values in HostForge's **Environment Variables** tab; do not create or 
 
 `QUEUE_CONNECTION=database` is already the repository's deployment recommendation. Use the existing HostForge queue worker; this feature does not require another service. Configure outbound allowlisting/TLS and time synchronization on the host as operational prerequisites.
 
-## Production rollout
+### Per-partner mode and credential rotation
 
-For a partner display-name refresh only, after deploying the application code, run only this command; it updates the `name` for each existing partner by unique code and leaves credentials, abilities, mode, and `last_used_at` unchanged. No migration or other seeder is needed:
+The effective mode is `mock` whenever global `INTEGRATION_MODE=mock`. Otherwise,
+delivery uses that row's `integration_partners.mode`; missing or invalid values
+fail safe to `mock`. The admin Integration deliveries page and its admin API
+show `effective_mode`. New partner rows are seeded as `mock`; rerunning
+`IntegrationPartnerSeeder` does not change an existing row's mode, key hash,
+webhook secret, or outbound token.
+
+An active super-admin must be supplied as the auditable operator for CLI
+changes. Mode and base-URL changes write an append-only audit row with partner,
+actor, and safe old/new values; repeated no-op changes do not create duplicate
+audit rows. `live` is refused unless that partner row already has a base URL
+and outbound token. `integrations:partner-url` accepts a validated HTTPS URL
+with a public host and records hostnames only; it does not put a URL path or
+credential in the audit metadata.
+
+API keys are stored as hashes; webhook secrets and outbound tokens are
+encrypted at rest. The API key and webhook secret are displayed once after the
+database transaction succeeds, so rotate them only in a private interactive
+terminal and deliver them through the approved vault. The partner-issued
+outbound token may be supplied in a non-interactive hosting console by passing
+the environment variable's **name**, never the secret, with `--from-env`:
 
 ```powershell
-php artisan db:seed --class="Database\Seeders\IntegrationPartnerSeeder" --force
+php artisan integrations:partner-rotate bdms --type=api-key --actor-id=<active-super-admin-user-id>
+php artisan integrations:partner-rotate bdms --type=webhook-secret --actor-id=<active-super-admin-user-id>
+php artisan integrations:partner-rotate bdms --type=outbound-token --actor-id=<active-super-admin-user-id> --from-env=PARTNER_NEW_TOKEN --no-interaction
 ```
 
-For a full integration rollout, back up the database and verify the maintenance/rollback window before deploying. After the application code is deployed and the environment variables have been set, run:
+### Exact one-partner live activation sequence (BDMS)
 
-```powershell
-php artisan optimize:clear
-php artisan migrate --force
-php artisan db:seed --class="Database\Seeders\ReferenceDataSeeder" --force
-php artisan db:seed --class="Database\Seeders\RbacReconciliationSeeder" --force
-php artisan db:seed --class="Database\Seeders\AdminRoleSeeder" --force
-php artisan db:seed --class="Database\Seeders\CareRequestRbacSeeder" --force
-php artisan db:seed --class="Database\Seeders\IntegrationPartnerSeeder" --force
-php artisan db:seed --class="Database\Seeders\IntegrationRbacSeeder" --force
-php artisan config:cache
-php artisan queue:restart
-```
+This sequence enables one approved partner only. Keep HostForge
+`INTEGRATION_MODE=mock` and every unapproved partner row in `mock` until step 4.
+Provision the partner-issued token under a temporary hosting secret variable
+named `PARTNER_NEW_TOKEN` for step 2 and remove it after rotation. No migration
+or seeder is needed for this sequence.
 
-Do not run plain `php artisan db:seed` or `DatabaseSeeder` in production. The explicit ordered classes above cover the shared reference/RBAC foundation, Admin's idempotent removal of only `view-er` and `view-admissions`, care-request RBAC, and all integration partner/RBAC configuration. These seeders are repeat-safe: they use `firstOrCreate`/`updateOrCreate`, additive `syncWithoutDetaching`, or a targeted detach of only the two denied Admin permissions. For existing integration partners, the partner seeder updates only the display name; newly created partners receive the configured initial settings. The migrations guard table creation. Configure the host scheduler to run `php artisan schedule:run` each minute; use the `hims:request-hads-export` command for a recurring approved dataset. Review migration status and seeded partner configuration before enabling live mode. Deploy with `INTEGRATION_MODE=mock` first; switch to `live` only after a signed test callback and consent review.
+1. Provision the approved base URL:
+
+   ```powershell
+   php artisan integrations:partner-url bdms https://<approved-bdms-host>/<base-path> --actor-id=<active-super-admin-user-id>
+   ```
+
+2. Rotate the API key and webhook secret using the interactive commands above,
+   then rotate the outbound token using the non-interactive command above.
+   Never paste secret values into command arguments, logs, or documentation.
+3. Set only BDMS's stored mode to live while the global override is still
+   `mock`:
+
+   ```powershell
+   php artisan integrations:partner-mode bdms live --actor-id=<active-super-admin-user-id>
+   ```
+
+4. Set HostForge `INTEGRATION_MODE=live`, then run:
+
+   ```powershell
+   php artisan config:cache
+   ```
+
+5. Restart the queue workers:
+
+   ```powershell
+   php artisan queue:restart
+   ```
+
+6. Ask the partner to call
+   `GET https://patientaccess.djnrmhs.com/api/v1/integrations/partner/status`
+   with `X-Partner-Code: bdms` and `X-Integration-Key` from the approved
+   secret vault. Expect HTTP 200 and
+   `{"success":true,"data":{"partner":"bdms"}}`. This verifies inbound key
+   authentication only, not webhook signing or outbound delivery.
+7. Roll back by setting HostForge `INTEGRATION_MODE=mock` first, then run:
+
+   ```powershell
+   php artisan config:cache
+   php artisan integrations:partner-mode bdms mock --actor-id=<active-super-admin-user-id>
+   php artisan queue:restart
+   ```
+
+   Confirm the effective mode is `mock` and review outstanding outbox rows;
+   preserve delivery, disclosure, and audit history. Global mock mode affects
+   every partner, so coordinate before using it where another partner is live.
+
+No `migrate --force` command is expected for this change. Do not run seeders or
+`DatabaseSeeder` in production as part of this sequence. Never activate live
+delivery before partner, privacy, consent, and security approval. Configure the
+host scheduler to run `php artisan schedule:run` each minute; use the
+`hims:request-hads-export` command for an approved recurring dataset.
 
 ## Integration status summary
 
@@ -318,7 +383,7 @@ The partner summary contains 12 codes: 10 implemented in mock mode and 2 contrac
 
 ## Limitations and live-mode prerequisites
 
-- Live partner endpoints, credentials, signatures, retry behavior, external catalog mappings, network/TLS policy, and partner responses were not verified. Keep `INTEGRATION_MODE=mock` until each partner contract and security review is complete.
+- Live partner endpoints, credentials, signatures, retry behavior, external catalog mappings, network/TLS policy, and partner responses were not verified. Keep global `INTEGRATION_MODE=mock` until each partner contract and security review is complete.
 - HRMS schedule day values are 0–6; provider mappings must be provisioned by trusted local setup before inbound sync. Schedule updates affect HRMS-owned schedule rows only. Existing appointment coverage uses the standard reassignment workflow for the explicit unavailable periods.
 - Bed occupancy is a current snapshot because the application does not maintain historical bed-state intervals. HADS `row_count` is the number of aggregate rows, not the number of patient records.
 - HADS local snapshots are aggregate-only and expire through the scheduler. Confirm the HostForge scheduler is active and agree any HADS-specific retention requirements before live use.
