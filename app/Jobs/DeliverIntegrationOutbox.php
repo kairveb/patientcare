@@ -17,6 +17,7 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 class DeliverIntegrationOutbox implements ShouldQueue
@@ -31,21 +32,9 @@ class DeliverIntegrationOutbox implements ShouldQueue
 
     public function handle(IntegrationPayloadFactory $payloads): void
     {
-        $outbox = IntegrationOutbox::query()->with('partner')->findOrFail($this->outboxId);
-        if (in_array($outbox->status, ['SENT', 'DEAD'], true)) {
+        $outbox = $this->claimOutbox();
+        if (! $outbox) {
             return;
-        }
-        if ($outbox->entity_type === 'vrds_dispatch_request') {
-            $transport = \App\Models\TransportRequest::query()->findOrFail($outbox->entity_id);
-            if ($transport->status === 'CANCELLED' && ! $transport->external_id) {
-                $outbox->update([
-                    'status' => 'DEAD',
-                    'last_error' => 'Cancelled before partner dispatch.',
-                    'next_retry_at' => null,
-                ]);
-
-                return;
-            }
         }
 
         $requestId = (string) Str::uuid();
@@ -71,8 +60,15 @@ class DeliverIntegrationOutbox implements ShouldQueue
             };
             $result = $client->send($outbox->partner, $path, $payload, $outbox->idempotency_key, $requestId);
 
+            $cancellationOutcome = null;
+            if ($outbox->entity_type === 'vrds_dispatch_cancel') {
+                $cancellationOutcome = app(\App\Services\TransportRequestService::class)
+                    ->applyCancellationResponse((int) $outbox->entity_id, $result['status'], $result['body']);
+            } else {
+                $this->storePartnerResponse($outbox, $result['body']);
+            }
+
             $outbox->update(['status' => 'SENT', 'next_retry_at' => null, 'last_error' => null]);
-            $this->storePartnerResponse($outbox, $result['body']);
             if ($outbox->entity_type === 'vrds_dispatch_request'
                 && $effectiveMode === 'mock'
                 && is_array($result['body']['mock_callbacks'] ?? null)) {
@@ -87,8 +83,16 @@ class DeliverIntegrationOutbox implements ShouldQueue
             IntegrationLog::create([
                 'integration' => $outbox->partner->code,
                 'event' => $path,
-                'status' => 'SUCCESS',
-                'metadata' => ['request_id' => $requestId, 'outbox_id' => $outbox->id],
+                'status' => match ($cancellationOutcome) {
+                    'PENDING' => 'PENDING',
+                    'BLOCKED_REVIEW' => 'REVIEW',
+                    default => 'SUCCESS',
+                },
+                'metadata' => array_filter([
+                    'request_id' => $requestId,
+                    'outbox_id' => $outbox->id,
+                    'cancellation_outcome' => $cancellationOutcome,
+                ], static fn ($value) => $value !== null),
                 'request_id' => $requestId,
                 'integration_partner_id' => $outbox->integration_partner_id,
                 'status_code' => $result['status'],
@@ -124,10 +128,83 @@ class DeliverIntegrationOutbox implements ShouldQueue
                 'integration_partner_id' => $outbox->integration_partner_id,
                 'status_code' => $exception instanceof PartnerRequestException ? $exception->statusCode : null,
             ]);
+            if ($dead && in_array($outbox->entity_type, ['vrds_dispatch_cancel', 'vrds_dispatch_request'], true)) {
+                app(\App\Services\TransportRequestService::class)
+                    ->markCancellationForReview((int) $outbox->entity_id, $outbox->entity_type);
+            }
             if (! $dead) {
                 self::dispatch($outbox->id)->delay(now()->addSeconds($delay));
             }
         }
+    }
+
+    private function claimOutbox(): ?IntegrationOutbox
+    {
+        return DB::transaction(function (): ?IntegrationOutbox {
+            $outbox = IntegrationOutbox::query()
+                ->with('partner')
+                ->lockForUpdate()
+                ->findOrFail($this->outboxId);
+
+            if (in_array($outbox->status, ['SENT', 'DEAD'], true)) {
+                return null;
+            }
+
+            $isVrdsCancellationFlow = $outbox->partner->code === 'vrds'
+                && in_array($outbox->entity_type, ['vrds_dispatch_request', 'vrds_dispatch_cancel'], true);
+            if (! $isVrdsCancellationFlow) {
+                return $outbox;
+            }
+
+            $staleSending = $outbox->status === 'SENDING'
+                && $outbox->updated_at
+                && $outbox->updated_at->lte(now()->subMinutes(2));
+            if ($outbox->status === 'SENDING' && ! $staleSending) {
+                return null;
+            }
+            if ($outbox->status === 'FAILED' && $outbox->next_retry_at?->isFuture()) {
+                return null;
+            }
+            if (! in_array($outbox->status, ['PENDING', 'FAILED', 'SENDING'], true)) {
+                return null;
+            }
+
+            if ($outbox->entity_type === 'vrds_dispatch_request') {
+                $transport = \App\Models\TransportRequest::query()
+                    ->lockForUpdate()
+                    ->findOrFail($outbox->entity_id);
+                if ($transport->status === 'CANCELLED'
+                    && ! $transport->external_id
+                    && $transport->cancellation_status !== 'PENDING') {
+                    $outbox->update([
+                        'status' => 'DEAD',
+                        'last_error' => 'Cancelled before partner dispatch.',
+                        'next_retry_at' => null,
+                    ]);
+
+                    return null;
+                }
+            }
+
+            if ($outbox->entity_type === 'vrds_dispatch_cancel') {
+                $transport = \App\Models\TransportRequest::query()
+                    ->lockForUpdate()
+                    ->findOrFail($outbox->entity_id);
+                if (in_array($transport->cancellation_status, ['CONFIRMED', 'BLOCKED_REVIEW'], true)) {
+                    $outbox->update([
+                        'status' => 'DEAD',
+                        'last_error' => 'Cancellation is already resolved or requires review.',
+                        'next_retry_at' => null,
+                    ]);
+
+                    return null;
+                }
+            }
+
+            $outbox->update(['status' => 'SENDING', 'next_retry_at' => null]);
+
+            return $outbox->fresh('partner');
+        });
     }
 
     private function storePartnerResponse(IntegrationOutbox $outbox, array $body): void
@@ -167,19 +244,17 @@ class DeliverIntegrationOutbox implements ShouldQueue
             if (! is_string($externalId) || trim($externalId) === '') {
                 throw new \UnexpectedValueException('VRDS dispatch response did not include an external request ID.');
             }
-            if ($externalId) {
-                $transport = \App\Models\TransportRequest::query()->find($outbox->entity_id);
-                if ($transport && ! $transport->external_id) {
+            $transport = \App\Models\TransportRequest::query()->find($outbox->entity_id);
+            if ($transport) {
+                if (! $transport->external_id) {
                     $transport->update(['external_id' => $externalId]);
-                    if ($transport->status === 'CANCELLED') {
-                        app(\App\Services\TransportRequestService::class)->queuePartnerCancellation($transport);
-                    } else {
-                        app(\App\Services\TransportRequestService::class)->recordOutboundAccepted(
-                            $transport,
-                            in_array($status, ['REQUESTED', 'ACCEPTED'], true) ? $status : 'ACCEPTED'
-                        );
-                    }
                 }
+                app(\App\Services\TransportRequestService::class)->recordOutboundAccepted(
+                    $transport,
+                    in_array($status, ['REQUESTED', 'ACCEPTED'], true) ? $status : 'ACCEPTED'
+                );
+                $transport->refresh();
+                app(\App\Services\TransportRequestService::class)->queuePartnerCancellation($transport);
             }
 
             return;

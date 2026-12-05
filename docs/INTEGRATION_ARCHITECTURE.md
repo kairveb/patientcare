@@ -207,7 +207,11 @@ Outbound requests use the shared outbox, retry policy, and `Idempotency-Key` hea
 }
 ```
 
-No patient name/reference, contact details, diagnosis, address, or free text is included. Each send attempt is recorded in `integration_disclosures` with a null patient subject, purpose `patient transport dispatch`, and the fields shared. A local cancellation with a known partner ID queues `POST /dispatch-requests/{external_id}/cancel` with the opaque `request_ref`; cancelling before a partner ID is returned suppresses the pending dispatch. Both request and cancellation deliveries reuse the outbox retry/dead-letter behavior.
+No patient name/reference, contact details, diagnosis, address, or free text is included. Each send attempt is recorded in `integration_disclosures` with a null patient subject, purpose `patient transport dispatch`, and the fields shared. A local cancellation with a known partner ID queues `POST /dispatch-requests/{external_id}/cancel` with the opaque `request_ref`; cancelling before a partner ID is returned suppresses the pending dispatch. Network failures use the shared outbox retry/dead-letter behavior; cancellation business outcomes are handled separately below.
+
+Cancellation is tracked separately from dispatch status. A local request that has not started an outbound attempt can be cancelled locally and its pending dispatch is suppressed. Outbox workers atomically claim dispatches as `SENDING` before making the network request. If cancellation races with a sending or previously attempted dispatch, the transport status is retained and `cancellation_status` becomes `PENDING`; once the dispatch response supplies an external ID, the cancellation is queued. A stale `SENDING` claim is retried with the same idempotency key.
+
+For a cancellation response, HTTP 200 confirms cancellation only when the response status is `CANCELLED`; HTTP 202 records `PENDING` only when the response status is `CANCELLATION_PENDING`. HTTP 409 and unexpected successful response shapes set `BLOCKED_REVIEW` and are not automatically retried. Network/partner failures continue through the outbox retry policy; if retries are exhausted, the cancellation is moved to `BLOCKED_REVIEW`. Until confirmation, the transport's dispatch status remains unchanged. A signed `CANCELLED` dispatch-status webhook confirms a pending cancellation; this is also allowed from `ARRIVED`. A `CANCELLED` callback from `ARRIVED` without a pending cancellation is rejected. Local cancellation before any outbound attempt has no Fleet cancellation state.
 
 Configured zone codes are `ER` (Emergency Department), `WARD` (Inpatient Ward), `MAIN_ENTRANCE` (Main Entrance), and `OUTSIDE` (outside address zone). The user selects only these codes; an outside street address is not collected or sent.
 
@@ -225,10 +229,10 @@ Statuses are `REQUESTED`, `ACCEPTED`, `DISPATCHED`, `ARRIVED`, `COMPLETED`, and 
 | `REQUESTED` | `ACCEPTED`, `CANCELLED` |
 | `ACCEPTED` | `DISPATCHED`, `CANCELLED` |
 | `DISPATCHED` | `ARRIVED`, `CANCELLED` |
-| `ARRIVED` | `COMPLETED` |
+| `ARRIVED` | `COMPLETED`, `CANCELLED` (only while a cancellation is pending) |
 | `COMPLETED`, `CANCELLED` | none |
 
-Same-state callbacks are idempotent; invalid transitions are audited and return 409, unknown external IDs return 404, and a replayed event returns its stored response. Only the VRDS partner key with `dispatch-status` ability and a valid webhook signature can post callbacks; human tokens/sessions are rejected. The requester receives a database notification on dispatch/arrival; emergency requests also notify active nurse-role accounts. Notification text contains no patient data. Mock mode returns a synthetic external ID and simulates accepted, dispatched, arrived, and completed states.
+Same-state callbacks are idempotent; invalid transitions are audited and return 409, unknown external IDs return 404, and a replayed event returns its stored response. A `CANCELLED` callback confirms the separate cancellation state. Only the VRDS partner key with `dispatch-status` ability and a valid webhook signature can post callbacks; human tokens/sessions are rejected. The requester receives a database notification on dispatch/arrival; emergency requests also notify active nurse-role accounts. Notification text contains no patient data. Mock dispatch returns a synthetic external ID and simulates accepted, dispatched, arrived, and completed states; mock cancellation returns HTTP 200 with `CANCELLED`.
 
 The ER visit and admission detail pages show transport status to doctor, nurse, registration, and super-admin under the corresponding existing view permission. The request/cancel controls require `request-patient-transport`, granted to nurse, registration, and super-admin. API listing/showing uses the same source-specific view permissions; API creation/cancellation uses the same creation/cancellation policy. Patient and admin users are denied on both web and API surfaces.
 

@@ -152,6 +152,9 @@ class TransportRequestController extends Controller
             'vehicle_ref' => $transport->vehicle_ref,
             'eta_at' => $transport->eta_at?->toIso8601String(),
             'status_updated_at' => $transport->status_updated_at?->toIso8601String(),
+            'cancellation_status' => $transport->cancellation_status,
+            'cancellation_requested_at' => $transport->cancellation_requested_at?->toIso8601String(),
+            'cancellation_status_updated_at' => $transport->cancellation_status_updated_at?->toIso8601String(),
             'cancelled_reason' => $transport->cancelled_reason,
         ];
     }

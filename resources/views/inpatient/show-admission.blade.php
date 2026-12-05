@@ -33,8 +33,15 @@
         <section class="rounded-xl border border-sky-200 bg-sky-50 p-4">
             <h3 class="font-semibold text-slate-800">Patient transport</h3>
             <p class="mt-1 text-sm text-slate-700">Status: {{ $transportRequest->status }} · Vehicle: {{ $transportRequest->vehicle_ref ?? '—' }} · ETA: {{ $transportRequest->eta_at?->format('M d, Y g:i A') ?? '—' }}</p>
+            @if ($transportRequest->cancellation_status === 'PENDING')
+                <p class="mt-2 text-sm text-amber-800">Cancellation pending Fleet confirmation.</p>
+            @elseif ($transportRequest->cancellation_status === 'CONFIRMED')
+                <p class="mt-2 text-sm text-green-800">Cancellation confirmed by Fleet.</p>
+            @elseif ($transportRequest->cancellation_status === 'BLOCKED_REVIEW')
+                <p class="mt-2 text-sm text-rose-800">Cancellation is blocked or requires review. Transport status is unchanged.</p>
+            @endif
             @can('cancel', $transportRequest)
-                @if (! in_array($transportRequest->status, ['COMPLETED', 'CANCELLED'], true))
+                @if (! in_array($transportRequest->status, ['COMPLETED', 'CANCELLED'], true) && ! in_array($transportRequest->cancellation_status, ['PENDING', 'CONFIRMED', 'BLOCKED_REVIEW'], true))
                     <form method="POST" action="{{ route('transport-requests.cancel', $transportRequest) }}" class="mt-3">
                         @csrf
                         <button class="rounded-lg border border-rose-300 bg-white px-3 py-2 text-sm text-rose-700">Cancel transport request</button>

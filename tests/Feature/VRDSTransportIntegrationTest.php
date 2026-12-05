@@ -22,6 +22,7 @@ use Database\Seeders\IntegrationPartnerSeeder;
 use Database\Seeders\IntegrationRbacSeeder;
 use Database\Seeders\ReferenceDataSeeder;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
@@ -287,6 +288,7 @@ class VRDSTransportIntegrationTest extends TestCase
                 'needs' => [],
                 'passenger_count' => 1,
                 'status' => 'REQUESTED',
+                'cancellation_status' => 'PENDING',
             ]);
         }
 
@@ -296,8 +298,8 @@ class VRDSTransportIntegrationTest extends TestCase
             $erPage = $this->actingAs($user)->get(route('emergency.show', $visit));
             $admissionPage = $this->actingAs($user)->get(route('admissions.show', $admission));
             if ($allowed) {
-                $erPage->assertOk()->assertSeeText('Status: REQUESTED');
-                $admissionPage->assertOk()->assertSeeText('Status: REQUESTED');
+                $erPage->assertOk()->assertSeeText('Status: REQUESTED')->assertSeeText('Cancellation pending Fleet confirmation.');
+                $admissionPage->assertOk()->assertSeeText('Status: REQUESTED')->assertSeeText('Cancellation pending Fleet confirmation.');
             } else {
                 $erPage->assertForbidden();
                 $admissionPage->assertForbidden();
@@ -384,7 +386,7 @@ class VRDSTransportIntegrationTest extends TestCase
             'pickup_zone' => 'ER',
             'destination_zone' => 'WARD',
         ], $nurse);
-        $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
+        $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->latest('id')->firstOrFail();
         config()->set('integrations.mode', 'live');
         config()->set('integrations.max_attempts', 2);
         IntegrationPartner::query()->where('code', 'vrds')->update([
@@ -397,6 +399,7 @@ class VRDSTransportIntegrationTest extends TestCase
         $job->handle(app(IntegrationPayloadFactory::class));
         $this->assertSame('FAILED', $dispatch->fresh()->status);
         $this->assertNotNull($dispatch->fresh()->next_retry_at);
+        $dispatch->update(['next_retry_at' => now()->subSecond()]);
         $job->handle(app(IntegrationPayloadFactory::class));
         $this->assertSame('DEAD', $dispatch->fresh()->status);
         $this->assertSame('REQUESTED', $transport->fresh()->status);
@@ -405,12 +408,155 @@ class VRDSTransportIntegrationTest extends TestCase
         IntegrationPartner::query()->where('code', 'vrds')->update(['active' => true, 'mode' => 'mock']);
         $transport->update(['external_id' => 'VRDS-CANCEL-1']);
         app(TransportRequestService::class)->cancel($transport, $nurse, 'Transport no longer needed');
+        $this->assertSame('REQUESTED', $transport->fresh()->status);
+        $this->assertSame('PENDING', $transport->fresh()->cancellation_status);
         $cancel = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_cancel')->firstOrFail();
         $cancelPayload = app(IntegrationPayloadFactory::class)->make($cancel, 'vrds-cancel-send');
         $this->assertSame(['request_ref'], array_keys($cancelPayload));
         (new DeliverIntegrationOutbox((int) $cancel->id))->handle(app(IntegrationPayloadFactory::class));
         $this->assertSame('SENT', $cancel->fresh()->status);
         $this->assertSame('CANCELLED', $transport->fresh()->status);
+        $this->assertSame('CONFIRMED', $transport->fresh()->cancellation_status);
+    }
+
+    public function test_unsent_transport_can_be_cancelled_locally_without_a_partner_cancel(): void
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'WARD',
+        ], $nurse);
+        $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
+
+        app(TransportRequestService::class)->cancel($transport, $nurse);
+
+        $this->assertSame('CANCELLED', $transport->fresh()->status);
+        $this->assertNull($transport->fresh()->cancellation_status);
+        $this->assertSame('DEAD', $dispatch->fresh()->status);
+        $this->assertDatabaseMissing('integration_outbox', ['entity_type' => 'vrds_dispatch_cancel']);
+
+        (new DeliverIntegrationOutbox((int) $dispatch->id))->handle(app(IntegrationPayloadFactory::class));
+        $this->assertSame('DEAD', $dispatch->fresh()->status);
+    }
+
+    public function test_in_flight_dispatch_is_cancelled_after_the_external_id_arrives(): void
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'WARD',
+        ], $nurse);
+        $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
+        $this->configureLiveVrds();
+
+        Http::fake(function ($request) use ($nurse, $transport) {
+            if (str_ends_with($request->url(), '/dispatch-requests')) {
+                app(TransportRequestService::class)->cancel($transport, $nurse);
+
+                return Http::response(['external_id' => 'VRDS-IN-FLIGHT', 'status' => 'ACCEPTED'], 202);
+            }
+
+            return Http::response(['status' => 'CANCELLED'], 200);
+        });
+
+        (new DeliverIntegrationOutbox((int) $dispatch->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $transport->refresh();
+        $this->assertSame('SENT', $dispatch->fresh()->status, $dispatch->fresh()->last_error ?? '');
+        $this->assertSame('ACCEPTED', $transport->status);
+        $this->assertSame('PENDING', $transport->cancellation_status);
+        $this->assertSame('VRDS-IN-FLIGHT', $transport->external_id);
+        $cancel = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_cancel')->firstOrFail();
+
+        (new DeliverIntegrationOutbox((int) $cancel->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('SENT', $cancel->fresh()->status, $cancel->fresh()->last_error ?? '');
+        $this->assertSame('CANCELLED', $transport->fresh()->status);
+        $this->assertSame('CONFIRMED', $transport->fresh()->cancellation_status);
+        Http::assertSentCount(2);
+    }
+
+    public function test_cancel_responses_only_confirm_matching_http_200_cancelled_result(): void
+    {
+        [$nurse, $transport, $cancel] = $this->queuedCancellation();
+        $this->configureLiveVrds();
+        Http::fake(['*' => Http::response(['status' => 'CANCELLED'], 200)]);
+
+        (new DeliverIntegrationOutbox((int) $cancel->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('SENT', $cancel->fresh()->status, $cancel->fresh()->last_error ?? '');
+        $this->assertSame('CANCELLED', $transport->fresh()->status);
+        $this->assertSame('CONFIRMED', $transport->fresh()->cancellation_status);
+        $this->assertSame('SENT', $cancel->fresh()->status);
+    }
+
+    public function test_http_202_pending_keeps_dispatch_state_unchanged(): void
+    {
+        [$nurse, $transport, $cancel] = $this->queuedCancellation();
+        $this->configureLiveVrds();
+        Http::fake(['*' => Http::response(['status' => 'CANCELLATION_PENDING'], 202)]);
+
+        (new DeliverIntegrationOutbox((int) $cancel->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('SENT', $cancel->fresh()->status, $cancel->fresh()->last_error ?? '');
+        $this->assertSame('REQUESTED', $transport->fresh()->status);
+        $this->assertSame('PENDING', $transport->fresh()->cancellation_status);
+        $this->assertSame('SENT', $cancel->fresh()->status);
+        $this->assertSame(0, $cancel->fresh()->attempts);
+    }
+
+    public function test_http_409_and_unexpected_success_responses_require_review_without_retry(): void
+    {
+        [$nurse, $transport, $cancel] = $this->queuedCancellation();
+        $this->configureLiveVrds();
+        Http::fake(['*' => Http::response(['status' => 'CANCELLED'], 409)]);
+
+        (new DeliverIntegrationOutbox((int) $cancel->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('REQUESTED', $transport->fresh()->status);
+        $this->assertSame('BLOCKED_REVIEW', $transport->fresh()->cancellation_status);
+        $this->assertSame('SENT', $cancel->fresh()->status);
+        $this->assertSame(0, $cancel->fresh()->attempts);
+
+        [$nurse, $unexpectedTransport, $unexpectedCancel] = $this->queuedCancellation();
+        $this->configureLiveVrds();
+        Http::fake(['*' => Http::response(['status' => 'CANCELLATION_PENDING'], 200)]);
+
+        (new DeliverIntegrationOutbox((int) $unexpectedCancel->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('REQUESTED', $unexpectedTransport->fresh()->status);
+        $this->assertSame('BLOCKED_REVIEW', $unexpectedTransport->fresh()->cancellation_status);
+        $this->assertSame('SENT', $unexpectedCancel->fresh()->status);
+        $this->assertSame(0, $unexpectedCancel->fresh()->attempts);
+    }
+
+    public function test_signed_cancelled_webhook_confirms_pending_cancellation_from_arrived_only(): void
+    {
+        $transport = $this->arrivedTransport(['cancellation_status' => null]);
+        $url = '/api/v1/integrations/vrds/webhooks/dispatch-status';
+
+        $this->signedRequest($url, [
+            'event_id' => 'arrived-cancel-without-request',
+            'external_id' => $transport->external_id,
+            'status' => 'CANCELLED',
+        ])->assertStatus(409);
+        $this->assertSame('ARRIVED', $transport->fresh()->status);
+
+        $transport->update(['cancellation_status' => 'PENDING']);
+        $this->signedRequest($url, [
+            'event_id' => 'arrived-cancel-confirmed',
+            'external_id' => $transport->external_id,
+            'status' => 'CANCELLED',
+        ])->assertOk();
+
+        $this->assertSame('CANCELLED', $transport->fresh()->status);
+        $this->assertSame('CONFIRMED', $transport->fresh()->cancellation_status);
     }
 
     private function sources(): array
@@ -439,6 +585,53 @@ class VRDSTransportIntegrationTest extends TestCase
         $user->roles()->attach($role);
 
         return $user;
+    }
+
+    private function queuedCancellation(): array
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'WARD',
+        ], $nurse);
+        $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->latest('id')->firstOrFail();
+        $transport->update(['external_id' => 'VRDS-'.str()->uuid()]);
+        $dispatch->update(['status' => 'SENT']);
+
+        app(TransportRequestService::class)->cancel($transport, $nurse);
+
+        return [$nurse, $transport, IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_cancel')->latest('id')->firstOrFail()];
+    }
+
+    private function arrivedTransport(array $attributes = []): TransportRequest
+    {
+        $transport = TransportRequest::query()->create($attributes + [
+            'source_type' => 'er_visit',
+            'source_id' => $this->sources()[0]->id,
+            'priority' => 'ROUTINE',
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'WARD',
+            'needs' => [],
+            'passenger_count' => 1,
+            'status' => 'ARRIVED',
+            'external_id' => 'VRDS-ARRIVED-'.str()->uuid(),
+        ]);
+
+        return $transport;
+    }
+
+    private function configureLiveVrds(): void
+    {
+        config()->set('integrations.mode', 'live');
+        IntegrationPartner::query()->where('code', 'vrds')->firstOrFail()->update([
+            'active' => true,
+            'mode' => 'live',
+            'base_url' => 'https://vrds.example.test',
+            'outbound_token' => 'test-outbound-token',
+        ]);
     }
 
     private function signedRequest(string $url, array $payload)

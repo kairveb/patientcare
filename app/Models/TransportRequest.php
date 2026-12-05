@@ -14,6 +14,8 @@ class TransportRequest extends Model
         'needs' => 'array',
         'eta_at' => 'datetime',
         'status_updated_at' => 'datetime',
+        'cancellation_requested_at' => 'datetime',
+        'cancellation_status_updated_at' => 'datetime',
     ];
 
     public function histories(): HasMany

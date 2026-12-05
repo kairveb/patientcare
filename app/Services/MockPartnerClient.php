@@ -16,6 +16,17 @@ class MockPartnerClient implements PartnerClient
         string $requestId
     ): array
     {
+        if ($partner->code === 'vrds' && str_ends_with($path, '/cancel')) {
+            return [
+                'status' => 200,
+                'body' => [
+                    'success' => true,
+                    'status' => 'CANCELLED',
+                    'request_id' => $requestId,
+                ],
+            ];
+        }
+
         if ($partner->code === 'vrds' && $path === '/dispatch-requests') {
             return [
                 'status' => 202,

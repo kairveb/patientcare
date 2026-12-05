@@ -6,6 +6,7 @@ use App\Models\Admission;
 use App\Models\ErVisit;
 use App\Models\IntegrationLog;
 use App\Models\IntegrationEvent;
+use App\Models\IntegrationOutbox;
 use App\Models\IntegrationPartner;
 use App\Models\TransportRequest;
 use App\Models\TransportRequestHistory;
@@ -23,11 +24,17 @@ class TransportRequestService
         'REQUESTED' => ['ACCEPTED', 'CANCELLED'],
         'ACCEPTED' => ['DISPATCHED', 'CANCELLED'],
         'DISPATCHED' => ['ARRIVED', 'CANCELLED'],
-        'ARRIVED' => ['COMPLETED'],
+        'ARRIVED' => ['COMPLETED', 'CANCELLED'],
         'COMPLETED' => [],
         'CANCELLED' => [],
         'FAILED' => [],
     ];
+
+    private const CANCELLATION_PENDING = 'PENDING';
+
+    private const CANCELLATION_CONFIRMED = 'CONFIRMED';
+
+    private const CANCELLATION_BLOCKED_REVIEW = 'BLOCKED_REVIEW';
 
     public function create(array $data, User $actor): TransportRequest
     {
@@ -70,21 +77,77 @@ class TransportRequestService
     public function cancel(TransportRequest $transport, User $actor, ?string $reason = null): TransportRequest
     {
         DB::transaction(function () use ($transport, $actor, $reason): void {
-            $transport = TransportRequest::query()->lockForUpdate()->findOrFail($transport->id);
-            if ($transport->status === 'COMPLETED') {
+            $dispatch = IntegrationOutbox::query()
+                ->where('entity_type', 'vrds_dispatch_request')
+                ->where('entity_id', $transport->id)
+                ->whereHas('partner', fn ($query) => $query->where('code', 'vrds'))
+                ->lockForUpdate()
+                ->first();
+            $locked = TransportRequest::query()->lockForUpdate()->findOrFail($transport->id);
+
+            if ($locked->status === 'COMPLETED') {
                 throw new ConflictHttpException('Completed transport requests cannot be cancelled.');
             }
-            if ($transport->status === 'CANCELLED') {
+            if ($locked->cancellation_status === self::CANCELLATION_CONFIRMED) {
+                throw new ConflictHttpException('The transport request is already cancelled.');
+            }
+            if ($locked->cancellation_status === self::CANCELLATION_BLOCKED_REVIEW) {
+                throw new ConflictHttpException('The transport cancellation requires review.');
+            }
+            if ($locked->status === 'CANCELLED') {
+                return;
+            }
+            if ($locked->cancellation_status === self::CANCELLATION_PENDING) {
                 return;
             }
 
-            $from = $transport->status;
-            $transport->update([
-                'status' => 'CANCELLED',
-                'cancelled_reason' => $reason,
-                'status_updated_at' => now(),
-            ]);
-            $this->history($transport, $from, 'CANCELLED', $actor->id, 'USER');
+            $dispatchMayHaveReachedPartner = $locked->external_id !== null
+                || ($dispatch && (
+                    in_array($dispatch->status, ['SENDING', 'SENT'], true)
+                    || $dispatch->attempts > 0
+                ));
+
+            if (! $dispatchMayHaveReachedPartner) {
+                $from = $locked->status;
+                $locked->update([
+                    'status' => 'CANCELLED',
+                    'cancelled_reason' => $reason,
+                    'status_updated_at' => now(),
+                ]);
+                $this->history($locked, $from, 'CANCELLED', $actor->id, 'USER', [
+                    'cancellation_state' => 'LOCAL',
+                ]);
+
+                if ($dispatch && in_array($dispatch->status, ['PENDING', 'FAILED'], true)) {
+                    $dispatch->update([
+                        'status' => 'DEAD',
+                        'last_error' => 'Cancelled before partner dispatch.',
+                        'next_retry_at' => null,
+                    ]);
+                }
+
+                return;
+            }
+
+            if (! $locked->external_id && $dispatch && in_array($dispatch->status, ['DEAD', 'SENT'], true)) {
+                $this->updateCancellationState(
+                    $locked,
+                    self::CANCELLATION_BLOCKED_REVIEW,
+                    $reason,
+                    $actor->id,
+                    'USER'
+                );
+
+                return;
+            }
+
+            $this->updateCancellationState(
+                $locked,
+                self::CANCELLATION_PENDING,
+                $reason,
+                $actor->id,
+                'USER'
+            );
         });
 
         $transport->refresh();
@@ -95,7 +158,7 @@ class TransportRequestService
 
     public function queuePartnerCancellation(TransportRequest $transport): void
     {
-        if ($transport->status !== 'CANCELLED' || ! $transport->external_id) {
+        if ($transport->cancellation_status !== self::CANCELLATION_PENDING || ! $transport->external_id) {
             return;
         }
 
@@ -104,6 +167,87 @@ class TransportRequestService
             'fields' => ['request_ref'],
             'external_id' => $transport->external_id,
         ]);
+    }
+
+    public function applyCancellationResponse(int $transportId, int $httpStatus, array $body): string
+    {
+        return DB::transaction(function () use ($transportId, $httpStatus, $body): string {
+            $transport = TransportRequest::query()->lockForUpdate()->findOrFail($transportId);
+
+            if ($transport->cancellation_status === self::CANCELLATION_CONFIRMED) {
+                return self::CANCELLATION_CONFIRMED;
+            }
+
+            $responseStatus = is_string($body['status'] ?? null)
+                ? strtoupper(trim($body['status']))
+                : '';
+            if ($httpStatus === 200 && $responseStatus === 'CANCELLED' && $transport->status !== 'COMPLETED') {
+                $from = $transport->status;
+                $transport->update([
+                    'status' => 'CANCELLED',
+                    'cancellation_status' => self::CANCELLATION_CONFIRMED,
+                    'cancellation_status_updated_at' => now(),
+                    'status_updated_at' => now(),
+                ]);
+                if ($from !== 'CANCELLED') {
+                    $this->history($transport, $from, 'CANCELLED', null, 'PARTNER', [
+                        'cancellation_status' => self::CANCELLATION_CONFIRMED,
+                    ]);
+                }
+
+                return self::CANCELLATION_CONFIRMED;
+            }
+
+            if ($httpStatus === 202
+                && $responseStatus === 'CANCELLATION_PENDING'
+                && $transport->status !== 'COMPLETED'
+                && $transport->status !== 'CANCELLED') {
+                $this->updateCancellationState(
+                    $transport,
+                    self::CANCELLATION_PENDING,
+                    $transport->cancelled_reason,
+                    null,
+                    'PARTNER'
+                );
+
+                return self::CANCELLATION_PENDING;
+            }
+
+            $this->updateCancellationState(
+                $transport,
+                self::CANCELLATION_BLOCKED_REVIEW,
+                $transport->cancelled_reason,
+                null,
+                'PARTNER'
+            );
+
+            return self::CANCELLATION_BLOCKED_REVIEW;
+        });
+    }
+
+    public function markCancellationForReview(int $transportId, string $entityType): void
+    {
+        if (! in_array($entityType, ['vrds_dispatch_cancel', 'vrds_dispatch_request'], true)) {
+            return;
+        }
+
+        DB::transaction(function () use ($transportId, $entityType): void {
+            $transport = TransportRequest::query()->lockForUpdate()->findOrFail($transportId);
+            if ($transport->cancellation_status !== self::CANCELLATION_PENDING) {
+                return;
+            }
+            if ($entityType === 'vrds_dispatch_request' && $transport->external_id) {
+                return;
+            }
+
+            $this->updateCancellationState(
+                $transport,
+                self::CANCELLATION_BLOCKED_REVIEW,
+                $transport->cancelled_reason,
+                null,
+                'SYSTEM'
+            );
+        });
     }
 
     public function applyPartnerStatus(IntegrationPartner $partner, array $data, string $requestId): array
@@ -127,6 +271,10 @@ class TransportRequestService
         $current = $transport->status;
         if ($current === $status) {
             $details = ['status_updated_at' => now()];
+            if ($status === 'CANCELLED' && $transport->cancellation_status !== self::CANCELLATION_CONFIRMED) {
+                $details['cancellation_status'] = self::CANCELLATION_CONFIRMED;
+                $details['cancellation_status_updated_at'] = now();
+            }
             if (array_key_exists('vehicle_ref', $data)) {
                 $details['vehicle_ref'] = $data['vehicle_ref'];
             }
@@ -152,8 +300,26 @@ class TransportRequestService
 
             return $this->error(409, 'invalid_status_transition', 'The transport status transition is not allowed.');
         }
+        if ($current === 'ARRIVED' && $status === 'CANCELLED'
+            && $transport->cancellation_status !== self::CANCELLATION_PENDING) {
+            IntegrationLog::create([
+                'integration' => 'vrds',
+                'event' => 'DISPATCH_STATUS_REJECTED',
+                'status' => 'FAILURE',
+                'metadata' => ['external_id' => $data['external_id'], 'from_status' => $current, 'to_status' => $status],
+                'request_id' => $requestId,
+                'integration_partner_id' => $partner->id,
+                'status_code' => 409,
+            ]);
+
+            return $this->error(409, 'invalid_status_transition', 'The transport status transition is not allowed.');
+        }
 
         $attributes = ['status' => $status, 'status_updated_at' => now()];
+        if ($status === 'CANCELLED') {
+            $attributes['cancellation_status'] = self::CANCELLATION_CONFIRMED;
+            $attributes['cancellation_status_updated_at'] = now();
+        }
         if (array_key_exists('vehicle_ref', $data)) {
             $attributes['vehicle_ref'] = $data['vehicle_ref'];
         }
@@ -246,7 +412,32 @@ class TransportRequestService
         return 'ROUTINE';
     }
 
-    private function history(TransportRequest $transport, ?string $from, string $to, ?int $actorId, string $source): void
+    private function updateCancellationState(
+        TransportRequest $transport,
+        string $state,
+        ?string $reason,
+        ?int $actorId,
+        string $source
+    ): void {
+        $transport->update([
+            'cancellation_status' => $state,
+            'cancelled_reason' => $reason,
+            'cancellation_requested_at' => $transport->cancellation_requested_at ?? now(),
+            'cancellation_status_updated_at' => now(),
+        ]);
+        $this->history($transport, $transport->status, $transport->status, $actorId, $source, [
+            'cancellation_status' => $state,
+        ]);
+    }
+
+    private function history(
+        TransportRequest $transport,
+        ?string $from,
+        string $to,
+        ?int $actorId,
+        string $source,
+        ?array $metadata = null
+    ): void
     {
         TransportRequestHistory::create([
             'transport_request_id' => $transport->id,
@@ -254,7 +445,7 @@ class TransportRequestService
             'to_status' => $to,
             'changed_by' => $actorId,
             'change_source' => $source,
-            'metadata' => null,
+            'metadata' => $metadata,
             'changed_at' => now(),
         ]);
     }
