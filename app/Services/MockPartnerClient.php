@@ -28,12 +28,19 @@ class MockPartnerClient implements PartnerClient
         }
 
         if ($partner->code === 'vrds' && $path === '/dispatch-requests') {
+            if (! is_array($payload['location_refs'] ?? null)
+                || ! is_string($payload['location_refs']['origin'] ?? null)
+                || ! is_string($payload['location_refs']['destination'] ?? null)) {
+                throw new \InvalidArgumentException('VRDS mock dispatch requires origin and destination location refs.');
+            }
+
             return [
                 'status' => 202,
                 'body' => [
                     'success' => true,
                     'external_id' => strtoupper($partner->code).'-'.substr($idempotencyKey, 0, 16),
                     'status' => 'ACCEPTED',
+                    'location_refs' => $payload['location_refs'],
                     'mock_callbacks' => [
                         [
                             'event_id' => 'mock-'.$idempotencyKey.'-accepted',

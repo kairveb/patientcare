@@ -10,6 +10,7 @@ use App\Models\Patient;
 use App\Models\Provider;
 use App\Models\TriageAssessment;
 use App\Models\TransportRequest;
+use App\Models\VRDSLocationReference;
 use App\Models\User;
 use App\Policies\ErVisitPolicy;
 use App\Services\TriageService;
@@ -291,6 +292,11 @@ class EmergencyController extends Controller
             ->where('source_id', $visit->id)
             ->latest()
             ->first();
+        $externalLocationRefs = VRDSLocationReference::query()
+            ->where('type', 'external')
+            ->where('active', true)
+            ->orderBy('label')
+            ->get(['id', 'fleet_ref', 'label']);
         $dischargeRequirements = [];
         if ($visit->queue) {
             try {
@@ -306,7 +312,7 @@ class EmergencyController extends Controller
         }
         $canCompleteErVisit = $visit->queue && $dischargeRequirements === [];
 
-        return view('emergency.show', compact('visit', 'providers', 'dischargeRequirements', 'canCompleteErVisit', 'transportRequest'));
+        return view('emergency.show', compact('visit', 'providers', 'dischargeRequirements', 'canCompleteErVisit', 'transportRequest', 'externalLocationRefs'));
     }
 
     public function triage(StoreTriageDecisionRequest $request, ErVisit $visit): \Illuminate\Http\RedirectResponse|JsonResponse

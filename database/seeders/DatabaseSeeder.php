@@ -22,6 +22,7 @@ class DatabaseSeeder extends Seeder
             CareRequestRbacSeeder::class,
             IntegrationPartnerSeeder::class,
             IntegrationRbacSeeder::class,
+            VRDSLocationReferenceSeeder::class,
         ]);
 
         if (! app()->environment('production')) {

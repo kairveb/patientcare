@@ -11,6 +11,7 @@ use App\Models\IntegrationPartner;
 use App\Models\TransportRequest;
 use App\Models\TransportRequestHistory;
 use App\Models\User;
+use App\Models\VRDSLocationReference;
 use App\Notifications\TransportStatusNotification;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -38,6 +39,30 @@ class TransportRequestService
 
     public function create(array $data, User $actor): TransportRequest
     {
+        $outsideCount = (int) ($data['pickup_zone'] === 'OUTSIDE')
+            + (int) ($data['destination_zone'] === 'OUTSIDE');
+        if ($outsideCount > 1) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'destination_zone' => ['A transport request cannot have OUTSIDE as both pickup and destination.'],
+            ]);
+        }
+        if ($outsideCount === 1) {
+            $externalReference = VRDSLocationReference::query()
+                ->whereKey($data['external_location_ref_id'] ?? null)
+                ->where('type', 'external')
+                ->where('active', true)
+                ->first();
+            if (! $externalReference) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'external_location_ref_id' => ['Select an active external destination or pickup from the catalog.'],
+                ]);
+            }
+        } elseif (! empty($data['external_location_ref_id'])) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'external_location_ref_id' => ['An external location can only be selected when one zone is OUTSIDE.'],
+            ]);
+        }
+
         $source = $data['source_type'] === 'er_visit'
             ? ErVisit::query()->findOrFail($data['source_id'])
             : Admission::query()->findOrFail($data['source_id']);
@@ -55,6 +80,7 @@ class TransportRequestService
                 'priority' => $priority,
                 'pickup_zone' => $data['pickup_zone'],
                 'destination_zone' => $data['destination_zone'],
+                'external_location_ref_id' => $data['external_location_ref_id'] ?? null,
                 'needs' => $needs,
                 'passenger_count' => $data['passenger_count'] ?? 1,
                 'status' => 'REQUESTED',
@@ -66,10 +92,21 @@ class TransportRequestService
             return $transport;
         });
 
-        $this->enqueue($transport, 'vrds_dispatch_request', [
-            'purpose' => 'patient transport dispatch',
-            'fields' => ['request_ref', 'priority', 'pickup_zone', 'destination_zone', 'needs', 'passenger_count'],
-        ]);
+        if ($outsideCount === 1) {
+            $this->enqueue($transport, 'vrds_dispatch_request', [
+                'purpose' => 'patient transport dispatch',
+                'fields' => [
+                    'request_ref',
+                    'priority',
+                    'pickup_zone',
+                    'destination_zone',
+                    'location_refs.origin',
+                    'location_refs.destination',
+                    'needs',
+                    'passenger_count',
+                ],
+            ]);
+        }
 
         return $transport->fresh();
     }

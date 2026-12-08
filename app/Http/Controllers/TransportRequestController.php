@@ -6,6 +6,7 @@ use App\Models\Admission;
 use App\Models\ErVisit;
 use App\Models\TransportRequest;
 use App\Models\User;
+use App\Models\VRDSLocationReference;
 use App\Services\TransportRequestService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -42,6 +43,11 @@ class TransportRequestController extends Controller
             'priority' => ['required_if:source_type,admission', 'nullable', Rule::in(['EMERGENCY', 'URGENT', 'ROUTINE'])],
             'pickup_zone' => ['required', Rule::in(array_keys(config('integrations.zones', [])))],
             'destination_zone' => ['required', Rule::in(array_keys(config('integrations.zones', [])))],
+            'external_location_ref_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('vrds_location_references', 'id')->where('type', 'external')->where('active', true),
+            ],
             'needs' => ['nullable', 'array:stretcher_required,oxygen_support,wheelchair'],
             'needs.stretcher_required' => ['sometimes', 'boolean'],
             'needs.oxygen_support' => ['sometimes', 'boolean'],
@@ -110,6 +116,11 @@ class TransportRequestController extends Controller
             'priority' => [$sourceType === 'admission' ? 'required' : 'nullable', Rule::in(['EMERGENCY', 'URGENT', 'ROUTINE'])],
             'pickup_zone' => ['required', Rule::in(array_keys(config('integrations.zones', [])))],
             'destination_zone' => ['required', Rule::in(array_keys(config('integrations.zones', [])))],
+            'external_location_ref_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('vrds_location_references', 'id')->where('type', 'external')->where('active', true),
+            ],
             'needs' => ['nullable', 'array:stretcher_required,oxygen_support,wheelchair'],
             'needs.stretcher_required' => ['sometimes', 'boolean'],
             'needs.oxygen_support' => ['sometimes', 'boolean'],
@@ -146,6 +157,10 @@ class TransportRequestController extends Controller
             'priority' => $transport->priority,
             'pickup_zone' => $transport->pickup_zone,
             'destination_zone' => $transport->destination_zone,
+            'external_location_ref_id' => $transport->external_location_ref_id,
+            'dispatch_error' => $transport->dispatchOutbox?->status === 'DEAD'
+                ? $transport->dispatchOutbox->last_error
+                : null,
             'needs' => $transport->needs,
             'passenger_count' => $transport->passenger_count,
             'status' => $transport->status,

@@ -47,6 +47,20 @@ class RoundTwoIntegrationService
 
     public function enqueueDischargedSummary(DischargeSummary $summary): void
     {
+        $encounter = $summary->encounter ?? $summary->admission?->encounter;
+        if (! $encounter) {
+            Log::warning('EMRS discharge summary was not queued because it has no linked encounter.', [
+                'discharge_summary_id' => $summary->id,
+                'er_visit_id' => $summary->er_visit_id,
+            ]);
+
+            return;
+        }
+
+        if ($encounter->status === Encounter::STATUS_COMPLETED) {
+            $this->enqueueCompletedEncounter($encounter);
+        }
+
         $this->enqueue('emrs', 'emrs_discharge_summary', $summary->id, [
             'purpose' => 'emrs_discharge_exchange',
             'version' => (string) ($summary->approved_at?->timestamp ?? $summary->updated_at?->timestamp),

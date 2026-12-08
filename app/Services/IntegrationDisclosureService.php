@@ -93,7 +93,17 @@ class IntegrationDisclosureService
             throw new \InvalidArgumentException('Patient-free disclosures are reserved for VRDS transport dispatch.');
         }
 
-        $allowedFields = ['request_ref', 'priority', 'pickup_zone', 'destination_zone', 'needs', 'passenger_count', 'status'];
+        $allowedFields = [
+            'request_ref',
+            'priority',
+            'pickup_zone',
+            'destination_zone',
+            'location_refs.origin',
+            'location_refs.destination',
+            'needs',
+            'passenger_count',
+            'status',
+        ];
         $fields = array_values(array_unique(array_intersect($fields, $allowedFields)));
         if ($fields === []) {
             throw new \InvalidArgumentException('Transport disclosure fields must use the approved allow-list.');

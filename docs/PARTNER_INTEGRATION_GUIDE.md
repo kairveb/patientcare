@@ -124,6 +124,8 @@ retention on the partner side as well.
   ```
 
 - **Expected outbound response:** `{"success":true,"external_id":"emrs-record-123","status":"RECEIVED"}`.
+- **Discharge ordering:** admission summaries use the admission's encounter when their own `encounter_id` is null. A discharge is held until that encounter's EMRS delivery is `SENT`; completed encounters are queued first if needed. Summaries without an encounter (including direct ER discharges) are not sent and are logged.
+- **Patient-reference export:** prepare an input CSV with `patient_id,patient_no` headers and run `php artisan integrations:export-patient-refs <input.csv> <output.csv> --partner=emrs|bdms|hics`. The output columns are `patient_ref,patient_no,partner`. EMRS references use its integration reference map; BDMS and HICS use the shared opaque patient reference sent in their payloads. Keep both files in approved secure storage and out of version control.
 - **Inbound example:**
 
   ```json
@@ -212,6 +214,7 @@ retention on the partner side as well.
   ```
 
 - **Expected outbound response:** `{"success":true,"external_id":"sas-event-123","status":"RECEIVED"}` (the response reference is not persisted for audit events).
+- **SAS account-reference export:** prepare an input CSV with `user_id,partner_account` headers and run `php artisan integrations:export-sas-user-refs <input.csv> <output.csv>`. The output columns are `user_ref,partner_account`, with `user_ref` matching the SAS `actor_ref` reference. Only doctor, nurse, and registration accounts are eligible; admin and super-admin accounts are rejected. Names and email addresses are not exported. Keep both files in approved secure storage and out of version control.
 - **Account-status callback example:**
 
   ```json

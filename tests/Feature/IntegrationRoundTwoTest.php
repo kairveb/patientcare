@@ -3,7 +3,9 @@
 namespace Tests\Feature;
 
 use App\Jobs\DeliverIntegrationOutbox;
+use App\Models\Admission;
 use App\Models\CareRequest;
+use App\Models\DischargeSummary;
 use App\Models\Encounter;
 use App\Models\IntegrationClinicalDocument;
 use App\Models\IntegrationEvent;
@@ -13,13 +15,16 @@ use App\Models\IntegrationReferenceMap;
 use App\Models\Patient;
 use App\Models\Permission;
 use App\Models\Prescription;
+use App\Models\Provider;
 use App\Models\Role;
 use App\Models\User;
+use App\Services\BillingAggregationService;
+use App\Services\CareRequestService;
 use App\Services\IntegrationPayloadFactory;
+use App\Services\IntegrationReference;
+use App\Services\IntegrationReferenceMapService;
 use App\Services\MockPartnerClient;
 use App\Services\PatientConsentService;
-use App\Services\CareRequestService;
-use App\Services\BillingAggregationService;
 use App\Services\PrescriptionService;
 use Database\Seeders\AdminRoleSeeder;
 use Database\Seeders\CareRequestRbacSeeder;
@@ -28,6 +33,7 @@ use Database\Seeders\IntegrationRbacSeeder;
 use Database\Seeders\ReferenceDataSeeder;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
@@ -204,6 +210,281 @@ class IntegrationRoundTwoTest extends TestCase
         $this->assertSame(1, IntegrationClinicalDocument::query()->count());
     }
 
+    public function test_emrs_clinical_document_webhook_accepts_raw_body_hmac_and_partner_headers_without_authorization(): void
+    {
+        $partner = IntegrationPartner::query()->where('code', 'emrs')->firstOrFail();
+        $encounter = Encounter::factory()->create();
+        $encounterReference = $this->encounterReference($partner, $encounter, 'opaque-contract-encounter');
+        $body = json_encode([
+            'encounter_ref' => $encounterReference,
+            'document_ref' => 'opaque-contract-document',
+            'status' => 'AVAILABLE',
+        ], JSON_THROW_ON_ERROR);
+        $timestamp = (string) now()->timestamp;
+        $headers = [
+            'HTTP_X_PARTNER_CODE' => 'emrs',
+            'HTTP_X_INTEGRATION_KEY' => 'test-emrs-secret',
+            'HTTP_X_WEBHOOK_TIMESTAMP' => $timestamp,
+            'HTTP_X_WEBHOOK_SIGNATURE' => hash_hmac('sha256', $timestamp.'.'.$body, 'webhook-secret-emrs'),
+            'HTTP_X_EVENT_ID' => 'emrs-contract-event',
+            'CONTENT_TYPE' => 'application/json',
+        ];
+
+        $this->assertArrayNotHasKey('HTTP_AUTHORIZATION', $headers);
+        $this->call(
+            'POST',
+            '/api/v1/integrations/emrs/webhooks/clinical-document',
+            [],
+            [],
+            [],
+            $headers,
+            $body
+        )->assertOk()->assertJsonPath('success', true)->assertJsonPath('data.status', 'AVAILABLE');
+
+        $this->assertDatabaseHas('integration_events', [
+            'integration_partner_id' => $partner->id,
+            'event_id' => 'emrs-contract-event',
+        ]);
+    }
+
+    public function test_emrs_encounter_delivery_marks_outbox_sent_after_successful_200_response(): void
+    {
+        $this->configureLiveEmrs();
+        Http::fake(['*' => Http::response(['external_id' => 'partner-encounter-1', 'status' => 'ACCEPTED'], 200)]);
+
+        $patient = Patient::factory()->create();
+        $encounter = Encounter::factory()->create([
+            'patient_id' => $patient->id,
+            'ended_at' => now(),
+            'primary_diagnosis_code' => 'Z00.0',
+        ]);
+        $this->grantEmrsConsent($patient);
+        $outbox = $this->outbox('emrs', 'emrs_encounter', $encounter->id, 'emrs-encounter-200');
+
+        (new DeliverIntegrationOutbox($outbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('SENT', $outbox->fresh()->status);
+        Http::assertSent(fn ($request): bool => $request->url() === 'https://emrs.example.test/encounters'
+            && $request->hasHeader('Authorization', 'Bearer test-outbound-emrs')
+            && $request->hasHeader('Idempotency-Key', $outbox->idempotency_key)
+            && $request->hasHeader('X-Request-ID')
+            && array_keys($request->data()) === [
+                'patient_ref',
+                'encounter_ref',
+                'encounter_type',
+                'started_at',
+                'ended_at',
+                'diagnosis_code',
+            ]
+            && $request['encounter_ref'] !== null);
+    }
+
+    public function test_emrs_discharge_delivery_marks_outbox_sent_after_successful_200_response(): void
+    {
+        $this->configureLiveEmrs();
+        Http::fake(['*' => Http::response(['external_id' => 'partner-discharge-1', 'status' => 'ACCEPTED'], 200)]);
+
+        [$patient, $encounter, $summary] = $this->emrsDischargeSummary();
+        $this->grantEmrsConsent($patient);
+        $this->outbox('emrs', 'emrs_encounter', $encounter->id, 'emrs-prerequisite-sent')
+            ->update(['status' => 'SENT']);
+        $outbox = $this->outbox('emrs', 'emrs_discharge_summary', $summary->id, 'emrs-discharge-200');
+        $expectedEncounterRef = app(IntegrationReferenceMapService::class)->for(
+            IntegrationPartner::query()->where('code', 'emrs')->firstOrFail(),
+            'encounter',
+            (int) $encounter->id
+        );
+
+        (new DeliverIntegrationOutbox($outbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('SENT', $outbox->fresh()->status);
+        Http::assertSent(fn ($request): bool => $request->url() === 'https://emrs.example.test/discharge-summaries'
+            && $request->hasHeader('Authorization', 'Bearer test-outbound-emrs')
+            && $request->hasHeader('Idempotency-Key', $outbox->idempotency_key)
+            && $request->hasHeader('X-Request-ID')
+            && array_keys($request->data()) === ['patient_ref', 'encounter_ref', 'discharge_ref', 'discharged_at']
+            && $request['encounter_ref'] === $expectedEncounterRef);
+    }
+
+    public function test_emrs_discharge_delivery_waits_for_encounter_to_be_sent(): void
+    {
+        $this->configureLiveEmrs();
+        Queue::fake();
+        Http::fake(['*' => Http::response(['external_id' => 'partner-accepted', 'status' => 'ACCEPTED'], 200)]);
+
+        [$patient, $encounter, $summary] = $this->emrsDischargeSummary();
+        $this->grantEmrsConsent($patient);
+        $dischargeOutbox = $this->outbox('emrs', 'emrs_discharge_summary', $summary->id, 'emrs-discharge-ordering');
+
+        (new DeliverIntegrationOutbox($dischargeOutbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $encounterOutbox = IntegrationOutbox::query()
+            ->where('integration_partner_id', IntegrationPartner::query()->where('code', 'emrs')->value('id'))
+            ->where('entity_type', 'emrs_encounter')
+            ->where('entity_id', $encounter->id)
+            ->firstOrFail();
+        $this->assertSame('PENDING', $encounterOutbox->status);
+        $this->assertSame('PENDING', $dischargeOutbox->fresh()->status);
+        $this->assertSame(0, $dischargeOutbox->fresh()->attempts);
+        $this->assertNotSame('DEAD', $dischargeOutbox->fresh()->status);
+        Http::assertNothingSent();
+
+        (new DeliverIntegrationOutbox($encounterOutbox->id))->handle(app(IntegrationPayloadFactory::class));
+        $this->assertSame('SENT', $encounterOutbox->fresh()->status);
+
+        (new DeliverIntegrationOutbox($dischargeOutbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('SENT', $dischargeOutbox->fresh()->status);
+        $requests = Http::recorded();
+        $this->assertSame('https://emrs.example.test/encounters', $requests[0][0]->url());
+        $this->assertSame('https://emrs.example.test/discharge-summaries', $requests[1][0]->url());
+    }
+
+    public function test_emrs_discharge_without_an_encounter_is_not_sent_and_logs_the_reason(): void
+    {
+        $this->configureLiveEmrs();
+        Http::fake();
+        Log::spy();
+
+        $patient = Patient::factory()->create();
+        $admission = Admission::query()->create([
+            'admission_number' => 'ADM-EMRS-NO-ENCOUNTER',
+            'patient_id' => $patient->id,
+            'status' => Admission::STATUS_DISCHARGED,
+        ]);
+        $provider = Provider::factory()->create();
+        $summary = DischargeSummary::query()->create([
+            'admission_id' => $admission->id,
+            'attending_provider_id' => $provider->id,
+            'authored_by' => $provider->user_id,
+            'final_diagnosis' => 'Test diagnosis',
+            'clinical_course' => 'Test course',
+            'discharge_instructions' => 'Test instructions',
+        ]);
+        $outbox = $this->outbox('emrs', 'emrs_discharge_summary', $summary->id, 'emrs-discharge-no-encounter');
+
+        (new DeliverIntegrationOutbox($outbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('DEAD', $outbox->fresh()->status);
+        $this->assertStringContainsString('no linked encounter', $outbox->fresh()->last_error);
+        Http::assertNothingSent();
+        Log::shouldHaveReceived('warning')->once()->withArgs(
+            fn (string $message, array $context): bool => $message === 'EMRS discharge delivery was not sent.'
+                && str_contains($context['reason'], 'no linked encounter')
+        );
+    }
+
+    public function test_patient_reference_export_uses_each_partners_payload_reference_contract(): void
+    {
+        $patient = Patient::factory()->create();
+        $inputPath = tempnam(sys_get_temp_dir(), 'patient-refs-');
+        file_put_contents($inputPath, "patient_id,patient_no\n{$patient->id},000123\n");
+        $outputPaths = [];
+
+        try {
+            foreach (['emrs', 'bdms', 'hics'] as $partnerCode) {
+                $outputPath = $inputPath.'.'.$partnerCode.'.out.csv';
+                $outputPaths[] = $outputPath;
+                $this->artisan('integrations:export-patient-refs', [
+                    'input' => $inputPath,
+                    'output' => $outputPath,
+                    '--partner' => $partnerCode,
+                ])->assertExitCode(0);
+
+                $rows = array_map('str_getcsv', file($outputPath));
+                $expectedReference = $partnerCode === 'emrs'
+                    ? app(IntegrationReferenceMapService::class)->for(
+                        IntegrationPartner::query()->where('code', $partnerCode)->firstOrFail(),
+                        'patient',
+                        (int) $patient->id
+                    )
+                    : app(IntegrationReference::class)->for('patient', (int) $patient->id);
+                $this->assertSame(['patient_ref', 'patient_no', 'partner'], $rows[0]);
+                $this->assertSame([$expectedReference, '000123', $partnerCode], $rows[1]);
+            }
+        } finally {
+            if (is_file($inputPath)) {
+                unlink($inputPath);
+            }
+            foreach ($outputPaths as $outputPath) {
+                if (is_file($outputPath)) {
+                    unlink($outputPath);
+                }
+            }
+        }
+    }
+
+    public function test_sas_user_reference_export_is_limited_to_allowed_accounts_and_omits_personal_details(): void
+    {
+        $allowedUsers = [];
+        foreach (['doctor', 'nurse', 'registration'] as $roleName) {
+            $role = Role::query()->where('name', $roleName)->firstOrCreate(
+                ['name' => $roleName],
+                ['label' => ucfirst($roleName)]
+            );
+            $user = User::factory()->create([
+                'name' => 'Private '.$roleName,
+                'email' => $roleName.'-private@example.test',
+            ]);
+            $user->roles()->attach($role);
+            $allowedUsers[] = $user;
+        }
+
+        $inputPath = tempnam(sys_get_temp_dir(), 'sas-user-refs-');
+        $outputPath = $inputPath.'.out.csv';
+        $input = "user_id,partner_account\n";
+        foreach ($allowedUsers as $index => $user) {
+            $input .= $user->id.',00000'.($index + 1)."\n";
+        }
+        file_put_contents($inputPath, $input);
+
+        try {
+            $this->artisan('integrations:export-sas-user-refs', [
+                'input' => $inputPath,
+                'output' => $outputPath,
+            ])->assertExitCode(0);
+
+            $rows = array_map('str_getcsv', file($outputPath));
+            $this->assertSame(['user_ref', 'partner_account'], $rows[0]);
+            foreach ($allowedUsers as $index => $user) {
+                $expectedReference = app(IntegrationReferenceMapService::class)->for(
+                    IntegrationPartner::query()->where('code', 'sas')->firstOrFail(),
+                    'user',
+                    (int) $user->id
+                );
+                $this->assertSame([$expectedReference, '00000'.($index + 1)], $rows[$index + 1]);
+            }
+            $contents = file_get_contents($outputPath);
+            foreach ($allowedUsers as $user) {
+                $this->assertStringNotContainsString($user->name, $contents);
+                $this->assertStringNotContainsString($user->email, $contents);
+            }
+
+            foreach (['admin', 'super-admin'] as $roleName) {
+                $role = Role::query()->where('name', $roleName)->firstOrCreate(
+                    ['name' => $roleName],
+                    ['label' => ucfirst($roleName)]
+                );
+                $user = User::factory()->create();
+                $user->roles()->attach($role);
+                file_put_contents($inputPath, "user_id,partner_account\n{$user->id},rejected-account\n");
+                $rejectedOutputPath = $outputPath.'.'.$roleName;
+
+                $this->artisan('integrations:export-sas-user-refs', [
+                    'input' => $inputPath,
+                    'output' => $rejectedOutputPath,
+                ])->assertExitCode(1);
+                $this->assertFileDoesNotExist($rejectedOutputPath);
+            }
+        } finally {
+            foreach ([$inputPath, $outputPath, $outputPath.'.admin', $outputPath.'.super-admin'] as $path) {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            }
+        }
+    }
+
     public function test_all_four_outboxes_are_consent_gated_retryable_and_dead_lettered(): void
     {
         Queue::fake();
@@ -313,7 +594,7 @@ class IntegrationRoundTwoTest extends TestCase
         }
 
         $patient = Patient::factory()->linkedTo($roles['patient'])->create();
-        $provider = \App\Models\Provider::factory()->create(['user_id' => $roles['doctor']->id]);
+        $provider = Provider::factory()->create(['user_id' => $roles['doctor']->id]);
         $permission = Permission::query()->firstOrCreate(['name' => 'view-encounters'], ['label' => 'View Encounters']);
         foreach (['doctor', 'nurse', 'super-admin'] as $roleName) {
             $roles[$roleName]->roles()->firstOrFail()->permissions()->syncWithoutDetaching([$permission->id]);
@@ -411,6 +692,50 @@ class IntegrationRoundTwoTest extends TestCase
         ], $overrides);
 
         return $this->call('POST', $path, [], [], [], $headers, $body);
+    }
+
+    private function configureLiveEmrs(): void
+    {
+        config()->set('integrations.mode', 'live');
+        IntegrationPartner::query()->where('code', 'emrs')->update(['mode' => 'live']);
+    }
+
+    private function grantEmrsConsent(Patient $patient): void
+    {
+        $consents = app(PatientConsentService::class);
+        $consents->record($patient, 'DATA_PRIVACY', true, null, 'self');
+        $consents->record($patient, 'EMRS_SHARING', true, null, 'self');
+    }
+
+    /**
+     * @return array{Patient, Encounter, DischargeSummary}
+     */
+    private function emrsDischargeSummary(): array
+    {
+        $patient = Patient::factory()->create();
+        $encounter = Encounter::factory()->create([
+            'patient_id' => $patient->id,
+            'ended_at' => now(),
+            'status' => Encounter::STATUS_COMPLETED,
+        ]);
+        $admission = Admission::query()->create([
+            'admission_number' => 'ADM-EMRS-'.strtoupper(fake()->bothify('??????')),
+            'patient_id' => $patient->id,
+            'encounter_id' => $encounter->id,
+            'status' => Admission::STATUS_DISCHARGED,
+        ]);
+        $summary = $admission->dischargeSummary()->create([
+            'encounter_id' => null,
+            'attending_provider_id' => $encounter->provider_id,
+            'authored_by' => $encounter->provider->user_id,
+            'status' => DischargeSummary::STATUS_APPROVED,
+            'final_diagnosis' => 'Test diagnosis',
+            'clinical_course' => 'Test course',
+            'discharge_instructions' => 'Test instructions',
+            'approved_at' => now(),
+        ]);
+
+        return [$patient, $encounter, $summary];
     }
 
     private function careRequest(string $type, array $attributes = []): CareRequest

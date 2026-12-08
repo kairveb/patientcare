@@ -15,6 +15,7 @@ use App\Models\ErVisit;
 use App\Models\Patient;
 use App\Models\Provider;
 use App\Models\TransportRequest;
+use App\Models\VRDSLocationReference;
 use App\Models\Ward;
 use App\Services\AdmissionService;
 use App\Services\BedManagementService;
@@ -161,8 +162,13 @@ class InpatientController extends Controller
             ->where('source_id', $admission->id)
             ->latest()
             ->first();
+        $externalLocationRefs = VRDSLocationReference::query()
+            ->where('type', 'external')
+            ->where('active', true)
+            ->orderBy('label')
+            ->get(['id', 'fleet_ref', 'label']);
 
-        return view('inpatient.show-admission', compact('admission', 'availableBeds', 'assignableBeds', 'wards', 'selectedWardId', 'billingSummary', 'billingError', 'paymentStatus', 'canDischarge', 'dischargeBlockReason', 'transportRequest', 'clearanceStatementReady'));
+        return view('inpatient.show-admission', compact('admission', 'availableBeds', 'assignableBeds', 'wards', 'selectedWardId', 'billingSummary', 'billingError', 'paymentStatus', 'canDischarge', 'dischargeBlockReason', 'transportRequest', 'externalLocationRefs', 'clearanceStatementReady'));
     }
 
     public function updateGuaranteeDetails(UpdateAdmissionGuaranteeRequest $request, Admission $admission)

@@ -192,22 +192,39 @@ The shared `AuditLogService` queues a minimized `POST /audit-events` feed for lo
 
 The hospital is the requester and local source of truth. `transport_requests` and `transport_request_histories` store local requests and status history; VRDS does not provide driver, vehicle-fleet, fuel, or route records. A request may originate from an ER visit or admission. ER priority is derived from the latest triage severity/level; admission priority is selected when requesting transport.
 
-Outbound requests use the shared outbox, retry policy, and `Idempotency-Key` header:
+Only an external pickup or destination is forwarded to Fleet. Internal transfers remain local and are not queued. The local zone mapping and external facility/location catalog are stored in `vrds_location_references`; active external catalog entries populate both transport forms. A transport request stores the selected external catalog row, preserving prior transport records through a nullable foreign key.
+
+Outbound requests use the shared outbox, retry policy, and `Idempotency-Key` header. Exactly one of `pickup_zone` and `destination_zone` is `OUTSIDE`. For an external pickup, the origin is the external ref and the destination is the internal ref; an external destination reverses that mapping:
 
 `POST /dispatch-requests`
 
 ```json
 {
-  "request_ref": "opaque-uuid",
-  "priority": "URGENT",
+  "request_ref": "TEST-CLINIC1-001",
+  "priority": "ROUTINE",
   "pickup_zone": "ER",
-  "destination_zone": "WARD",
-  "needs": {"stretcher_required": true, "oxygen_support": false, "wheelchair": false},
+  "destination_zone": "OUTSIDE",
+  "location_refs": {
+    "origin": "DJNRMHS-ER-PICKUP",
+    "destination": "EXT-HOSP-016"
+  },
+  "needs": {"stretcher_required": true},
   "passenger_count": 1
 }
 ```
 
-No patient name/reference, contact details, diagnosis, address, or free text is included. Each send attempt is recorded in `integration_disclosures` with a null patient subject, purpose `patient transport dispatch`, and the fields shared. A local cancellation with a known partner ID queues `POST /dispatch-requests/{external_id}/cancel` with the opaque `request_ref`; cancelling before a partner ID is returned suppresses the pending dispatch. Network failures use the shared outbox retry/dead-letter behavior; cancellation business outcomes are handled separately below.
+The `location_refs` values must match the case-sensitive Fleet ref format `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Proposed starter refs (not Fleet-approved) are `DJNRMHS-ER-PICKUP`, `DJNRMHS-WARD-PICKUP`, `DJNRMHS-MAIN-ENTRANCE`, `EXT-HOSP-002` (North Caloocan Doctors Hospital), `EXT-HOSP-016` (East Avenue Medical Center), `EXT-HOSP-017` (Philippine Heart Center), and `EXT-HOSP-025` (Philippine General Hospital). Fleet maintains the final catalog; add destinations with `php artisan integrations:vrds-location-refs add` rather than changing application source. For example:
+
+```sh
+php artisan integrations:vrds-location-refs list
+php artisan integrations:vrds-location-refs add --type=external --facility-code=123 --fleet-ref=EXT-LOC-123 --label="External destination" --actor-id=123
+php artisan integrations:vrds-location-refs approve EXT-LOC-123 --actor-id=123
+php artisan integrations:vrds-location-refs deactivate EXT-LOC-123 --actor-id=123
+```
+
+Mutations require an active super-admin `--actor-id` and are audited.
+
+No patient name/reference, contact details, diagnosis, address, or free text is included. Each send attempt is recorded in `integration_disclosures` with a null patient subject, purpose `patient transport dispatch`, and the fields shared (including `location_refs.origin` and `location_refs.destination`). Live sending blocks unapproved refs by default in production. For one deliberate test with proposed refs, set `VRDS_BLOCK_UNAPPROVED_LOCATION_REFS=false` only in that test process/environment, then remove the override; mock mode is not blocked by this setting. A local cancellation with a known partner ID queues `POST /dispatch-requests/{external_id}/cancel` with the opaque `request_ref`; cancelling before a partner ID is returned suppresses the pending dispatch. Network failures use the shared outbox retry/dead-letter behavior; catalog/approval validation failures are dead-lettered without retry and shown to users who can view the transport request.
 
 Cancellation is tracked separately from dispatch status. A local request that has not started an outbound attempt can be cancelled locally and its pending dispatch is suppressed. Outbox workers atomically claim dispatches as `SENDING` before making the network request. If cancellation races with a sending or previously attempted dispatch, the transport status is retained and `cancellation_status` becomes `PENDING`; once the dispatch response supplies an external ID, the cancellation is queued. A stale `SENDING` claim is retried with the same idempotency key.
 

@@ -11,6 +11,7 @@ use App\Models\IntegrationExport;
 use Illuminate\Validation\ValidationException;
 use App\Models\Patient;
 use App\Models\Prescription;
+use App\Models\VRDSLocationReference;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 
@@ -20,7 +21,7 @@ class IntegrationPayloadFactory
     {
     }
 
-    public function make(IntegrationOutbox $outbox, ?string $requestId = null): array
+    public function make(IntegrationOutbox $outbox, ?string $requestId = null, ?string $effectiveMode = null): array
     {
         $reference = $outbox->payload_reference;
         if (in_array($outbox->entity_type, ['vrds_dispatch_request', 'vrds_dispatch_cancel'], true)) {
@@ -29,12 +30,6 @@ class IntegrationPayloadFactory
             }
             $transport = \App\Models\TransportRequest::query()->findOrFail($outbox->entity_id);
             $fields = $reference['fields'] ?? ['request_ref'];
-            app(IntegrationDisclosureService::class)->recordNoPatient(
-                $outbox->partner,
-                $reference['purpose'] ?? 'patient transport dispatch',
-                $fields,
-                $requestId ?: (string) Str::uuid()
-            );
             $requestRef = app(IntegrationReferenceMapService::class)->for(
                 $outbox->partner,
                 'transport_request',
@@ -42,14 +37,75 @@ class IntegrationPayloadFactory
             );
 
             if ($outbox->entity_type === 'vrds_dispatch_cancel') {
+                app(IntegrationDisclosureService::class)->recordNoPatient(
+                    $outbox->partner,
+                    $reference['purpose'] ?? 'patient transport dispatch',
+                    $fields,
+                    $requestId ?: (string) Str::uuid()
+                );
+
                 return ['request_ref' => $requestRef];
             }
+
+            $pickupIsOutside = $transport->pickup_zone === 'OUTSIDE';
+            $destinationIsOutside = $transport->destination_zone === 'OUTSIDE';
+            if ($pickupIsOutside === $destinationIsOutside) {
+                throw ValidationException::withMessages([
+                    'location_refs' => ['VRDS dispatch requires exactly one OUTSIDE zone; internal transfers are not sent to Fleet.'],
+                ]);
+            }
+
+            $externalReference = VRDSLocationReference::query()
+                ->whereKey($transport->external_location_ref_id)
+                ->where('type', 'external')
+                ->where('active', true)
+                ->first();
+            if (! $externalReference) {
+                throw ValidationException::withMessages([
+                    'location_refs' => ['The selected external Fleet location is missing or inactive. Select an active catalog entry before dispatch.'],
+                ]);
+            }
+
+            $pickupReference = $pickupIsOutside
+                ? $externalReference
+                : $this->internalReference($transport->pickup_zone);
+            $destinationReference = $destinationIsOutside
+                ? $externalReference
+                : $this->internalReference($transport->destination_zone);
+            foreach ([$pickupReference, $destinationReference] as $locationReference) {
+                if (! $locationReference->active
+                    || ! VRDSLocationReference::isValidFleetRef($locationReference->fleet_ref)) {
+                    throw ValidationException::withMessages([
+                        'location_refs' => ['A required Fleet location ref is inactive or invalid. Update the VRDS location catalog before dispatch.'],
+                    ]);
+                }
+            }
+
+            $effectiveMode ??= app(IntegrationModeResolver::class)->effectiveModeFor($outbox->partner);
+            if ($effectiveMode === 'live'
+                && config('integrations.vrds.block_unapproved_location_refs')
+                && (! $pickupReference->approved || ! $destinationReference->approved)) {
+                throw ValidationException::withMessages([
+                    'location_refs' => ['Live VRDS dispatch is blocked because one or more location refs are not approved.'],
+                ]);
+            }
+
+            app(IntegrationDisclosureService::class)->recordNoPatient(
+                $outbox->partner,
+                $reference['purpose'] ?? 'patient transport dispatch',
+                $fields,
+                $requestId ?: (string) Str::uuid()
+            );
 
             return [
                 'request_ref' => $requestRef,
                 'priority' => $transport->priority,
                 'pickup_zone' => $transport->pickup_zone,
                 'destination_zone' => $transport->destination_zone,
+                'location_refs' => [
+                    'origin' => $pickupReference->fleet_ref,
+                    'destination' => $destinationReference->fleet_ref,
+                ],
                 'needs' => $transport->needs ?? [],
                 'passenger_count' => $transport->passenger_count,
             ];
@@ -98,12 +154,15 @@ class IntegrationPayloadFactory
             'prescription' => Prescription::query()->findOrFail($outbox->entity_id),
             'emrs_encounter' => Encounter::query()->findOrFail($outbox->entity_id),
             'emrs_discharge_summary' => DischargeSummary::query()
-                ->with(['encounter', 'admission', 'erVisit'])
+                ->with(['encounter', 'admission.encounter', 'admission.discharge', 'erVisit'])
                 ->findOrFail($outbox->entity_id),
             default => throw new \LogicException('Unsupported integration outbox entity.'),
         };
         $patient = $this->patientFor($entity);
         $this->assertBdmsAdmissionBillingReady($outbox, $entity);
+        $dischargeEncounter = $outbox->entity_type === 'emrs_discharge_summary'
+            ? ($entity->encounter ?? $entity->admission?->encounter)
+            : null;
         $fields = match ($outbox->entity_type) {
             'billing_statement', 'billing_clearance' => ['patient_ref', 'statement_ref', 'encounter_ref', 'admission_ref', 'total', 'currency'],
             'care_request_lis' => ['patient_ref', 'request_ref', 'tests', 'urgency'],
@@ -113,12 +172,7 @@ class IntegrationPayloadFactory
                 'patient_ref', 'encounter_ref', 'encounter_type', 'started_at', 'ended_at',
                 $entity->primary_diagnosis_code ? 'diagnosis_code' : null,
             ])),
-            'emrs_discharge_summary' => array_values(array_filter([
-                'patient_ref',
-                $entity->encounter_id !== null ? 'encounter_ref' : null,
-                'discharge_ref',
-                'discharged_at',
-            ])),
+            'emrs_discharge_summary' => ['patient_ref', 'encounter_ref', 'discharge_ref', 'discharged_at'],
             default => ['patient_ref', 'admission_ref', 'request_ref', 'coverage_code', 'requested_amount'],
         };
         $this->disclose($outbox, $patient, $reference['purpose'], $fields);
@@ -165,17 +219,26 @@ class IntegrationPayloadFactory
         if ($outbox->entity_type === 'emrs_discharge_summary') {
             $partner = $outbox->partner;
             $mapped = app(IntegrationReferenceMapService::class);
-            $encounter = $entity->encounter;
+            if (! $dischargeEncounter) {
+                throw ValidationException::withMessages([
+                    'encounter_ref' => ['An EMRS discharge summary requires a linked admission or encounter.'],
+                ]);
+            }
             $dischargedAt = $entity->admission?->discharge?->discharged_at
-                ?? $encounter?->ended_at
+                ?? $dischargeEncounter->ended_at
                 ?? $entity->erVisit?->updated_at;
+            if (! $dischargedAt) {
+                throw ValidationException::withMessages([
+                    'discharged_at' => ['An EMRS discharge summary requires a discharge timestamp.'],
+                ]);
+            }
 
-            return array_filter([
+            return [
                 'patient_ref' => $mapped->for($partner, 'patient', (int) $patient->id),
-                'encounter_ref' => $encounter ? $mapped->for($partner, 'encounter', (int) $encounter->id) : null,
+                'encounter_ref' => $mapped->for($partner, 'encounter', (int) $dischargeEncounter->id),
                 'discharge_ref' => $mapped->for($partner, 'discharge_summary', (int) $entity->id),
-                'discharged_at' => $dischargedAt?->toIso8601String(),
-            ], static fn ($value) => $value !== null && $value !== '');
+                'discharged_at' => $dischargedAt->toIso8601String(),
+            ];
         }
 
         if ($outbox->partner->code === 'bdms') {
@@ -218,11 +281,28 @@ class IntegrationPayloadFactory
         ];
     }
 
+    private function internalReference(string $zone): VRDSLocationReference
+    {
+        $reference = VRDSLocationReference::query()
+            ->where('type', 'internal')
+            ->where('local_zone', $zone)
+            ->where('active', true)
+            ->first();
+        if (! $reference) {
+            throw ValidationException::withMessages([
+                'location_refs' => ["No active Fleet location ref is configured for the internal {$zone} zone."],
+            ]);
+        }
+
+        return $reference;
+    }
+
     private function patientFor(Model $entity): Patient
     {
         if ($entity instanceof EncounterBill) {
             return $entity->patient;
         }
+
         if ($entity instanceof \App\Models\BillingClearanceRequest) {
             return $entity->admission->patient;
         }

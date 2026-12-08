@@ -40,6 +40,9 @@
             @elseif ($transportRequest->cancellation_status === 'BLOCKED_REVIEW')
                 <p class="mt-2 text-sm text-rose-800">Cancellation is blocked or requires review. Transport status is unchanged.</p>
             @endif
+            @if ($transportRequest->dispatchOutbox?->status === 'DEAD')
+                <p role="alert" class="mt-2 text-sm text-rose-800">Fleet dispatch was not sent: {{ $transportRequest->dispatchOutbox->last_error }}</p>
+            @endif
             @can('cancel', $transportRequest)
                 @if (! in_array($transportRequest->status, ['COMPLETED', 'CANCELLED'], true) && ! in_array($transportRequest->cancellation_status, ['PENDING', 'CONFIRMED', 'BLOCKED_REVIEW'], true))
                     <form method="POST" action="{{ route('transport-requests.cancel', $transportRequest) }}" class="mt-3">
@@ -67,18 +70,31 @@
                         <label class="text-sm">Pickup zone
                             <select name="pickup_zone" required class="mt-1 w-full rounded border-slate-300">
                                 @foreach (config('integrations.zones') as $code => $label)
-                                    <option value="{{ $code }}" @selected($code === 'WARD')>{{ $label }}</option>
+                                    @if ($code !== 'OUTSIDE')
+                                        <option value="{{ $code }}" @selected(old('pickup_zone', 'WARD') === $code)>{{ $label }}</option>
+                                    @endif
                                 @endforeach
                             </select>
                         </label>
                         <label class="text-sm">Destination zone
-                            <select name="destination_zone" required class="mt-1 w-full rounded border-slate-300">
+                            <select id="admission-destination-zone" name="destination_zone" required class="mt-1 w-full rounded border-slate-300">
                                 @foreach (config('integrations.zones') as $code => $label)
-                                    <option value="{{ $code }}" @selected($code === 'MAIN_ENTRANCE')>{{ $label }}</option>
+                                    @if ($code !== 'OUTSIDE')
+                                        <option value="{{ $code }}" @selected(old('destination_zone', 'MAIN_ENTRANCE') === $code)>{{ $label }}</option>
+                                    @endif
                                 @endforeach
+                                <option value="OUTSIDE" @selected(old('destination_zone') === 'OUTSIDE')>External destination</option>
                             </select>
                         </label>
                     </div>
+                    <label id="admission-external-location-wrap" class="hidden text-sm">External destination
+                        <select id="admission-external-location" name="external_location_ref_id" class="mt-1 w-full rounded border-slate-300">
+                            <option value="">Select an active external destination</option>
+                            @foreach ($externalLocationRefs as $locationRef)
+                                <option value="{{ $locationRef->id }}" @selected((string) old('external_location_ref_id') === (string) $locationRef->id)>{{ $locationRef->label }} ({{ $locationRef->fleet_ref }})</option>
+                            @endforeach
+                        </select>
+                    </label>
                     <div class="flex flex-wrap gap-4 text-sm">
                         <label><input type="checkbox" name="needs[stretcher_required]" value="1"> Stretcher</label>
                         <label><input type="checkbox" name="needs[oxygen_support]" value="1"> Oxygen support</label>
@@ -86,6 +102,20 @@
                     </div>
                     <button class="rounded-lg bg-sky-700 px-4 py-2 text-sm font-semibold text-white">Request transport</button>
                 </form>
+                <script>
+                    (() => {
+                        const zone = document.getElementById('admission-destination-zone');
+                        const wrap = document.getElementById('admission-external-location-wrap');
+                        const location = document.getElementById('admission-external-location');
+                        const update = () => {
+                            const external = zone.value === 'OUTSIDE';
+                            wrap.classList.toggle('hidden', !external);
+                            location.required = external;
+                        };
+                        zone.addEventListener('change', update);
+                        update();
+                    })();
+                </script>
             </section>
         @endif
     @endif

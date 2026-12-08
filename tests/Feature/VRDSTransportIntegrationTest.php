@@ -4,17 +4,18 @@ namespace Tests\Feature;
 
 use App\Jobs\DeliverIntegrationOutbox;
 use App\Models\Admission;
-use App\Models\ErQueue;
 use App\Models\ErVisit;
 use App\Models\IntegrationDisclosure;
 use App\Models\IntegrationEvent;
 use App\Models\IntegrationOutbox;
 use App\Models\IntegrationPartner;
+use App\Models\IntegrationReferenceMap;
 use App\Models\Patient;
 use App\Models\Permission;
 use App\Models\Role;
 use App\Models\TransportRequest;
 use App\Models\User;
+use App\Models\VRDSLocationReference;
 use App\Services\IntegrationPayloadFactory;
 use App\Services\TransportRequestService;
 use Database\Seeders\AdminRoleSeeder;
@@ -36,6 +37,7 @@ class VRDSTransportIntegrationTest extends TestCase
         $this->seed(ReferenceDataSeeder::class);
         $this->seed(AdminRoleSeeder::class);
         $this->seed(IntegrationRbacSeeder::class);
+        $this->seed(\Database\Seeders\VRDSLocationReferenceSeeder::class);
         config()->set('integrations.mode', 'mock');
         $this->seed(IntegrationPartnerSeeder::class);
         IntegrationPartner::query()->where('code', 'vrds')->firstOrFail()->update([
@@ -51,32 +53,47 @@ class VRDSTransportIntegrationTest extends TestCase
     {
         $requester = $this->userWithRole('nurse');
         [$visit] = $this->sources();
-        ErQueue::query()->create([
-            'er_visit_id' => $visit->id,
-            'priority' => 'Level 1',
-            'status' => 'WAITING',
-            'queued_at' => now(),
-        ]);
 
         $transport = app(TransportRequestService::class)->create([
             'source_type' => 'er_visit',
             'source_id' => $visit->id,
             'pickup_zone' => 'ER',
-            'destination_zone' => 'WARD',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
             'needs' => ['stretcher_required' => true],
         ], $requester);
 
+        IntegrationReferenceMap::query()
+            ->where('integration_partner_id', IntegrationPartner::query()->where('code', 'vrds')->value('id'))
+            ->where('resource_type', 'transport_request')
+            ->where('resource_id', $transport->id)
+            ->update(['emr_reference' => 'TEST-CLINIC1-001']);
+
         $outbox = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
         $payload = app(IntegrationPayloadFactory::class)->make($outbox, 'vrds-test-send-1');
-        $this->assertSame('EMERGENCY', $payload['priority']);
-        $this->assertSame(['request_ref', 'priority', 'pickup_zone', 'destination_zone', 'needs', 'passenger_count'], array_keys($payload));
+        $this->assertSame('TEST-CLINIC1-001', $payload['request_ref']);
+        $this->assertSame('ROUTINE', $payload['priority']);
+        $this->assertSame('ER', $payload['pickup_zone']);
+        $this->assertSame('OUTSIDE', $payload['destination_zone']);
+        $this->assertSame(['origin' => 'DJNRMHS-ER-PICKUP', 'destination' => 'EXT-HOSP-016'], $payload['location_refs']);
+        $this->assertSame(['stretcher_required' => true], $payload['needs']);
+        $this->assertSame(1, $payload['passenger_count']);
+        $this->assertSame(['request_ref', 'priority', 'pickup_zone', 'destination_zone', 'location_refs', 'needs', 'passenger_count'], array_keys($payload));
         $this->assertStringNotContainsString($visit->patient->first_name, json_encode($payload, JSON_THROW_ON_ERROR));
+        $this->assertStringNotContainsString($visit->patient->last_name, json_encode($payload, JSON_THROW_ON_ERROR));
+        $this->assertStringNotContainsString($visit->patient->mrn, json_encode($payload, JSON_THROW_ON_ERROR));
         $this->assertDatabaseHas('integration_disclosures', [
             'integration_partner_id' => $outbox->integration_partner_id,
             'patient_id' => null,
             'purpose' => 'patient transport dispatch',
             'request_id' => 'vrds-test-send-1',
         ]);
+        $this->assertContains('location_refs.origin', IntegrationDisclosure::query()
+            ->where('request_id', 'vrds-test-send-1')
+            ->value('fields_shared'));
+        $this->assertContains('location_refs.destination', IntegrationDisclosure::query()
+            ->where('request_id', 'vrds-test-send-1')
+            ->value('fields_shared'));
         $this->assertInstanceOf(IntegrationDisclosure::class, IntegrationDisclosure::query()->where('request_id', 'vrds-test-send-1')->first());
 
         (new DeliverIntegrationOutbox((int) $outbox->id))->handle(app(IntegrationPayloadFactory::class));
@@ -347,9 +364,150 @@ class VRDSTransportIntegrationTest extends TestCase
             'source_id' => $visit->id,
             'pickup_zone' => 'OUTSIDE',
             'destination_zone' => 'ER',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
             'needs' => ['address' => 'Synthetic outside address', 'wheelchair' => true],
         ], $nurse);
         $this->assertSame(['wheelchair' => true], $transport->needs);
+    }
+
+    public function test_internal_transfers_are_kept_local_and_not_forwarded_to_fleet(): void
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'WARD',
+        ], $nurse);
+
+        $this->assertSame('REQUESTED', $transport->status);
+        $this->assertDatabaseMissing('integration_outbox', [
+            'entity_type' => 'vrds_dispatch_request',
+            'entity_id' => $transport->id,
+        ]);
+    }
+
+    public function test_external_pickup_reverses_the_location_refs(): void
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'OUTSIDE',
+            'destination_zone' => 'ER',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
+        ], $nurse);
+        $outbox = IntegrationOutbox::query()->where('entity_id', $transport->id)->firstOrFail();
+
+        $payload = app(IntegrationPayloadFactory::class)->make($outbox);
+
+        $this->assertSame([
+            'origin' => 'EXT-HOSP-016',
+            'destination' => 'DJNRMHS-ER-PICKUP',
+        ], $payload['location_refs']);
+    }
+
+    public function test_unapproved_location_refs_block_live_delivery_without_retry_and_show_error(): void
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
+        ], $nurse);
+        $outbox = IntegrationOutbox::query()->where('entity_id', $transport->id)->firstOrFail();
+        $this->configureLiveVrds();
+        config()->set('integrations.vrds.block_unapproved_location_refs', true);
+
+        (new DeliverIntegrationOutbox((int) $outbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('DEAD', $outbox->fresh()->status);
+        $this->assertSame(1, $outbox->fresh()->attempts);
+        $this->assertNull($outbox->fresh()->next_retry_at);
+        $this->assertStringContainsString('not approved', $outbox->fresh()->last_error);
+        $this->actingAs($nurse)->get(route('emergency.show', $visit))
+            ->assertOk()
+            ->assertSeeText('Fleet dispatch was not sent')
+            ->assertSeeText('not approved');
+    }
+
+    public function test_deactivated_external_ref_is_dead_lettered_without_disclosure_or_retry(): void
+    {
+        $nurse = $this->userWithRole('nurse');
+        [$visit] = $this->sources();
+        $transport = app(TransportRequestService::class)->create([
+            'source_type' => 'er_visit',
+            'source_id' => $visit->id,
+            'pickup_zone' => 'ER',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
+        ], $nurse);
+        $outbox = IntegrationOutbox::query()->where('entity_id', $transport->id)->firstOrFail();
+        VRDSLocationReference::query()->whereKey($transport->external_location_ref_id)->update(['active' => false]);
+
+        (new DeliverIntegrationOutbox((int) $outbox->id))->handle(app(IntegrationPayloadFactory::class));
+
+        $this->assertSame('DEAD', $outbox->fresh()->status);
+        $this->assertNull($outbox->fresh()->next_retry_at);
+        $this->assertStringContainsString('missing or inactive', $outbox->fresh()->last_error);
+        $this->assertDatabaseMissing('integration_disclosures', [
+            'integration_partner_id' => $outbox->integration_partner_id,
+            'patient_id' => null,
+        ]);
+    }
+
+    public function test_vrds_location_reference_command_audits_changes_and_validates_ref_format(): void
+    {
+        $admin = $this->userWithRole('super-admin');
+        $actorOption = ['--actor-id' => $admin->id];
+
+        $this->artisan('integrations:vrds-location-refs', [
+            'action' => 'add',
+            '--type' => 'external',
+            '--facility-code' => 'TEST-123',
+            '--fleet-ref' => 'EXT-LOC-TEST_123',
+            '--label' => 'Test destination',
+            ...$actorOption,
+        ])->assertExitCode(0);
+        $this->assertDatabaseHas('vrds_location_references', [
+            'fleet_ref' => 'EXT-LOC-TEST_123',
+            'active' => true,
+            'approved' => false,
+        ]);
+
+        $this->artisan('integrations:vrds-location-refs', [
+            'action' => 'add',
+            '--type' => 'external',
+            '--facility-code' => 'INVALID',
+            '--fleet-ref' => 'invalid ref',
+            '--label' => 'Invalid destination',
+            ...$actorOption,
+        ])->assertExitCode(1);
+
+        $this->artisan('integrations:vrds-location-refs', [
+            'action' => 'approve',
+            'reference' => 'EXT-LOC-TEST_123',
+            ...$actorOption,
+        ])->assertExitCode(0);
+        $this->artisan('integrations:vrds-location-refs', [
+            'action' => 'deactivate',
+            'reference' => 'EXT-LOC-TEST_123',
+            ...$actorOption,
+        ])->assertExitCode(0);
+        $this->assertDatabaseHas('vrds_location_references', [
+            'fleet_ref' => 'EXT-LOC-TEST_123',
+            'active' => false,
+            'approved' => true,
+        ]);
+        $this->assertDatabaseHas('audit_logs', [
+            'action' => 'VRDS_LOCATION_REF_ADDED',
+            'user_id' => $admin->id,
+        ]);
     }
 
     public function test_partner_outage_does_not_block_local_er_or_admission_transport_requests(): void
@@ -384,7 +542,8 @@ class VRDSTransportIntegrationTest extends TestCase
             'source_type' => 'er_visit',
             'source_id' => $visit->id,
             'pickup_zone' => 'ER',
-            'destination_zone' => 'WARD',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
         ], $nurse);
         $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->latest('id')->firstOrFail();
         config()->set('integrations.mode', 'live');
@@ -427,7 +586,8 @@ class VRDSTransportIntegrationTest extends TestCase
             'source_type' => 'er_visit',
             'source_id' => $visit->id,
             'pickup_zone' => 'ER',
-            'destination_zone' => 'WARD',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
         ], $nurse);
         $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
 
@@ -450,7 +610,8 @@ class VRDSTransportIntegrationTest extends TestCase
             'source_type' => 'er_visit',
             'source_id' => $visit->id,
             'pickup_zone' => 'ER',
-            'destination_zone' => 'WARD',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
         ], $nurse);
         $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->firstOrFail();
         $this->configureLiveVrds();
@@ -595,7 +756,8 @@ class VRDSTransportIntegrationTest extends TestCase
             'source_type' => 'er_visit',
             'source_id' => $visit->id,
             'pickup_zone' => 'ER',
-            'destination_zone' => 'WARD',
+            'destination_zone' => 'OUTSIDE',
+            'external_location_ref_id' => $this->externalHospitalId('016'),
         ], $nurse);
         $dispatch = IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_request')->latest('id')->firstOrFail();
         $transport->update(['external_id' => 'VRDS-'.str()->uuid()]);
@@ -604,6 +766,14 @@ class VRDSTransportIntegrationTest extends TestCase
         app(TransportRequestService::class)->cancel($transport, $nurse);
 
         return [$nurse, $transport, IntegrationOutbox::query()->where('entity_type', 'vrds_dispatch_cancel')->latest('id')->firstOrFail()];
+    }
+
+    private function externalHospitalId(string $facilityCode): int
+    {
+        return (int) VRDSLocationReference::query()
+            ->where('type', 'external')
+            ->where('facility_code', $facilityCode)
+            ->value('id');
     }
 
     private function arrivedTransport(array $attributes = []): TransportRequest

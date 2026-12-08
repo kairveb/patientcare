@@ -5,6 +5,12 @@ return [
     'webhook_tolerance_seconds' => (int) env('INTEGRATION_WEBHOOK_TOLERANCE_SECONDS', 300),
     'max_attempts' => (int) env('INTEGRATION_MAX_ATTEMPTS', 8),
     'export_retention_days' => (int) env('INTEGRATION_EXPORT_RETENTION_DAYS', 30),
+    'vrds' => [
+        'block_unapproved_location_refs' => env(
+            'VRDS_BLOCK_UNAPPROVED_LOCATION_REFS',
+            env('APP_ENV', 'production') === 'production'
+        ),
+    ],
     'partners' => [
         'bdms' => [
             'name' => 'Billing and Discharge Management System (BDMS)',
